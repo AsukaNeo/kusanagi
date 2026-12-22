@@ -1,0 +1,14 @@
+; The settings menu's look, linked into the exe as RECOMP_THEME
+; (xboxrecomp src/video/fb_present.c, theme_load). The logo is black and
+; silver, so the accent is picked, not taken from it: a cold electric blue.
+accent  = #2E8CFF
+panel   = #0C0C0E
+side    = #000000
+select  = #0A1E3C
+text    = #D2D2D2
+dim     = #84848A
+value   = #FFFFFF
+hot     = #6CB0FF
+font    = Segoe UI
+heading = Bahnschrift
+caps    = 1
