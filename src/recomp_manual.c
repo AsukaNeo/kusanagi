@@ -244,8 +244,173 @@ static void ksn_spin_wait_hook(uint32_t va)
     fflush(stderr);
 }
 
+/* CRI's default error callback (0x00135EF0) is `jmp $`. Log what tripped it
+ * instead: the stream ring buffer sub_00136230 calls it when a chunk handed
+ * back isn't just before the lane's position (code -3). cdecl (obj, code). */
+void sub_00135EF0(void)
+{
+    static volatile LONG n;
+    uint32_t sp = g_esp;
+    if (InterlockedIncrement(&n) <= 8) {
+        uint32_t sj = g_edi, ck = g_esi, i;
+        fprintf(stderr, "[KSN] CRI error %d obj %08X tid %lu ret %08X\n",
+                (int)MEM32(sp + 8), MEM32(sp + 4), GetCurrentThreadId(), MEM32(sp));
+        if (MEM32(sp) == 0x001362AAu || MEM32(sp) == 0x00136312u) {
+            fprintf(stderr, "  ring %08X lane %u chunk %08X: data %08X len %d\n  ring:",
+                    sj, MEM32(sp + 0x20), ck, MEM32(ck), (int)MEM32(ck + 4));
+            for (i = 0; i < 0x40; i += 4) fprintf(stderr, " %08X", MEM32(sj + i));
+            fprintf(stderr, "\n  stack:");
+            for (i = 0x18; i < 0x200; i += 4) {
+                uint32_t v = MEM32(sp + i);
+                if (v >= 0x00011000u && v < 0x001D4000u) fprintf(stderr, " %08X", v);
+            }
+            fprintf(stderr, "\n");
+        }
+        fflush(stderr);
+    }
+    if (getenv("KSN_CRI_TRAP") && getenv("KSN_CRI_TRAP")[0] == '1')
+        for (;;) Sleep(1000);
+    g_esp += 4;
+}
+
+/* CRI's server pass against stream start and stop, and CRI's lock (2026-12-22).
+ *
+ * The middleware server thread (0x130740, priority 1) runs the server list
+ * in passes (sub_001368C0). An ADX stream's pass takes a chunk from the
+ * stream's ring buffer under CRI's lock, decodes without it, and hands the
+ * rest back under it again. Main (priority 0) starts and stops streams
+ * (sub_0012F810, sub_0012F970, and the two at 0x145A60 / 0x145CB0), which
+ * reset that ring buffer (0x00135FB0) without the lock: on the console the
+ * server thread outranks main, so main never runs mid-pass. Here it can
+ * (the guest CPU lock's quantum and starvation hand-overs), the hand-back
+ * finds the buffer reset under it, and CRI's check calls its error callback
+ * (above). That was the freeze, or after it the guard thread left spinning
+ * at 4 fps.
+ *
+ * So a pass and a start or stop exclude each other through a host lock,
+ * recursive per thread. A thread that waits lets go of the guest CPU
+ * meanwhile. KSN_CRI_PASS=0 turns it off. */
+extern int  xbox_GuestCpuHeld(void);
+extern int  xbox_GuestCpuRelease(int kind, uint32_t where);
+extern void xbox_GuestCpuAcquire(void);
+extern void xbox_GuestCpuBlocked(void);
+extern int  xbox_IrqlThisThreadBlocksDpcs(void);
+
+static CRITICAL_SECTION s_pass_lock;
+static volatile LONG s_pass_ready;
+static volatile DWORD s_pass_owner;
+static int s_pass_depth;
+static volatile LONG s_pass_waits;
+static __declspec(thread) int t_pass_bypass;
+static __declspec(thread) int t_mwidle;
+
+/* The middleware-idle thread (0x1307B0) runs passes too, but for main:
+ * main holds a start or stop and pushes it across its border
+ * (sub_00130690, "adxm_goto_mwidle_border"), waiting for it. It goes
+ * straight in; making it wait deadlocked every boot. */
+void sub_001307B0_enter(void)
+{
+    t_mwidle = 1;
+}
+
+static void pass_take(void)
+{
+    DWORD me = GetCurrentThreadId();
+
+    if (s_pass_owner == me) {
+        s_pass_depth++;
+        return;
+    }
+    if (!s_pass_ready || t_mwidle || xbox_IrqlThisThreadBlocksDpcs()) {
+        t_pass_bypass++;
+        return;
+    }
+    if (!TryEnterCriticalSection(&s_pass_lock)) {
+        int held = xbox_GuestCpuHeld();
+        if (InterlockedIncrement(&s_pass_waits) <= 3)
+            fprintf(stderr, "[KSN] CRI pass: thread %lu waits for thread %lu\n",
+                    (unsigned long)me, (unsigned long)s_pass_owner);
+        if (held) {
+            xbox_GuestCpuRelease(0 /* XBOX_GUEST_CPU_KERNEL */, 0);
+            xbox_GuestCpuBlocked();
+        }
+        EnterCriticalSection(&s_pass_lock);
+        if (held)
+            xbox_GuestCpuAcquire();
+    }
+    s_pass_owner = me;
+    s_pass_depth = 1;
+}
+
+static void pass_give(void)
+{
+    if (s_pass_owner == GetCurrentThreadId()) {
+        if (--s_pass_depth == 0) {
+            s_pass_owner = 0;
+            LeaveCriticalSection(&s_pass_lock);
+        }
+    } else if (t_pass_bypass > 0) {
+        t_pass_bypass--;
+    }
+}
+
+extern void sub_001368C0_gen(void);
+extern void sub_0012F810_gen(void);
+extern void sub_0012F970_gen(void);
+extern void sub_00145A60_gen(void);
+extern void sub_00145CB0_gen(void);
+void sub_001368C0(void) { pass_take(); sub_001368C0_gen(); pass_give(); }   /* the server pass */
+void sub_0012F810(void) { pass_take(); sub_0012F810_gen(); pass_give(); }   /* stream start */
+void sub_0012F970(void) { pass_take(); sub_0012F970_gen(); pass_give(); }   /* stream stop */
+void sub_00145A60(void) { pass_take(); sub_00145A60_gen(); pass_give(); }   /* stream start (0x145AD0 resets) */
+void sub_00145CB0(void) { pass_take(); sub_00145CB0_gen(); pass_give(); }   /* stream stop (0x145CE3 resets) */
+
+/* CRI's own lock (sub_0013C330 / sub_0013C350) takes the same host lock:
+ * one global nesting count, and enter (0x00130620) keeps the caller's old
+ * priority in one global (0x2CA300). A second thread walking in while the
+ * count is up leaves the first at 15 for good, and its next enter saves 15:
+ * CRI's force-unlock loop (0x0013C370, "E02082301 : force unlocked") then
+ * calls leave forever, at time-critical priority (2026-12-22). One lock for
+ * both, so there is no order between two locks to deadlock on. */
+extern void sub_0013C330_gen(void);
+extern void sub_0013C350_gen(void);
+void sub_0013C330(void) { pass_take(); sub_0013C330_gen(); }
+void sub_0013C350(void) { sub_0013C350_gen(); pass_give(); }
+
+/* And CRI's enter and leave themselves (they call the title's routines
+ * through 0x20DC48 / 0x20DC50): nine places call enter directly, eight
+ * leave, outside the lock above -- among them the vsync thread's own round
+ * (0x0013A610 via 0x001335E0 / 0x00133600). */
+extern void sub_00136510_gen(void);
+extern void sub_00136530_gen(void);
+void sub_00136510(void) { pass_take(); sub_00136510_gen(); }
+void sub_00136530(void) { sub_00136530_gen(); pass_give(); }
+
+/* Diagnostic: every ring buffer reset (0x00135FB0), with the thread, its
+ * callers and the pass lock owner. KSN_RESET_LOG=1. */
+void sub_00135FB0_enter(void)
+{
+    static int on = -1;
+    static volatile LONG n;
+    uint32_t sp = g_esp, i;
+    if (on < 0) on = getenv("KSN_RESET_LOG") && getenv("KSN_RESET_LOG")[0] == '1';
+    if (!on || InterlockedIncrement(&n) > 400) return;
+    fprintf(stderr, "[KSN] reset ring %08X tid %lu cri count %d pass owner %lu:",
+            MEM32(sp + 4), GetCurrentThreadId(), (int)MEM32(0x20EAF0),
+            (unsigned long)s_pass_owner);
+    for (i = 0; i < 0x100; i += 4) {
+        uint32_t v = MEM32(sp + i);
+        if (v >= 0x00011000u && v < 0x001D4000u) fprintf(stderr, " %08X", v);
+    }
+    fprintf(stderr, "\n");
+}
+
 void ksn_manual_init(void)
 {
+    if (getenv("KSN_CRI_PASS") == NULL || getenv("KSN_CRI_PASS")[0] != '0') {
+        InitializeCriticalSection(&s_pass_lock);
+        s_pass_ready = 1;
+    }
     extern void (*g_xbox_spin_wait_hook)(uint32_t va);
     g_xbox_spin_wait_hook = ksn_spin_wait_hook;
 }

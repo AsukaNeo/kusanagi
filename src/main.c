@@ -138,6 +138,7 @@ static void ksn_default_env(void)
         { "RECOMP_GUEST_LOCK",      "1" },
         { "RECOMP_VBLANK",          "1" },   /* the intro waits on vblank */
         { "RECOMP_AC97_READY",      "1" },   /* APU: audio, voice stops */
+        { "RECOMP_CONTIG_QUARANTINE", "512" }, /* freed contiguous blocks rest before reuse: late GPU writes land in DirectSound otherwise (UC2) */
         { "RECOMP_HEAP_RECLAIM",    "1" },
         { "RECOMP_USB",             "1" },
         { "RECOMP_USB_PADS",        "1" },
