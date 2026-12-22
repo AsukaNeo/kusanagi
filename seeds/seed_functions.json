@@ -28,5 +28,10 @@
   "start": "0x00130B70",
   "observed": true,
   "note": "PsCreateSystemThreadEx StartContext1 observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x0001E920",
+  "observed": false,
+  "note": "Body of the vblank callback 0x0001E5E0, reached only by its tail jmp; undetected, it lifted as a do-nothing stub and the game never saw a swap complete."
  }
 ]
