@@ -153,12 +153,6 @@ static void ksn_default_env(void)
          * stopped another title cold (UC2's allocator, Sega GT Online's pad). */
         { "RECOMP_EXT_VMA",         "1" },
         { "RECOMP_CONTIG_AVOID_IMAGE", "1" },
-        /* The title screen is a Sofdec movie drawn as a linear 640x448
-         * texture. Validating each texture once per frame kept a stale
-         * verdict on its frame buffers for good, so the GPU back ends drew
-         * the title with no background or logo (2026-12-21); checking at
-         * every bind costs nothing measurable here (30 fps either way). */
-        { "RECOMP_TEX_VALIDATE_ONCE", "0" },
         /* Keep running in the background. The toolkit pauses at the next
          * flip when the window loses focus, and on a shared desktop that
          * read as a frozen intro movie and a D3D fence wait that never
