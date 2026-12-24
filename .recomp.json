@@ -1,0 +1,45 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Murakumo: Renegade Mech Pursuit",
+  "system": "Xbox",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "sha1": "3ed48540d9947bdec73859d60fecdd04ca275d68"
+  },
+  "project": "Kusanagi",
+  "status": "in-progress",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "Xboxrecomp",
+  "started": "2026-12-21",
+  "notes": "Alpha (0.1). The menus and missions play with music, speech and sound at 25 to 30 fps on a Vulkan renderer (Direct3D 11 optional), with upscaling. Needs your own North American copy. Not played through yet; freezes or crashes can still happen.",
+  "approach": "Static recompilation of the XBE to C with xboxrecomp; NV2A pushbuffers drawn by a Vulkan back end (Direct3D 11 optional)",
+  "maintainers": [
+    {
+      "name": "AsukaNeo",
+      "link": "https://github.com/AsukaNeo"
+    }
+  ],
+  "links": [
+    {
+      "label": "Download",
+      "url": "https://github.com/AsukaNeo/kusanagi/releases"
+    },
+    {
+      "label": "Source",
+      "url": "https://github.com/AsukaNeo/kusanagi"
+    }
+  ],
+  "tags": [
+    "alpha",
+    "upscaling",
+    "launcher"
+  ],
+  "help": [
+    "Playing through the whole game",
+    "Freezes and crashes",
+    "Testing on more graphics cards"
+  ]
+}
