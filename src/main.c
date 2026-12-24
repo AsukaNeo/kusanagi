@@ -72,7 +72,7 @@ extern ptrdiff_t g_xbox_mem_offset;
  */
 #define YOUR_GAME_ENTRY_POINT   0x0012A4F0
 
-/* Where the game's files (default.xbe and its media folder) are, found at
+/* Where the game's files (default.xbe and its data and link folders) are, found at
  * start-up rather than fixed at build time, so a build runs wherever it is
  * unpacked. The first of these that holds default.xbe wins:
  *   RECOMP_GAME_DIR          set by hand
@@ -147,6 +147,10 @@ static void ksn_default_env(void)
         { "RECOMP_KEYBOARD",        "1" },
         { "RECOMP_PB_EXEC",         "1" },   /* the NV2A executor draws */
         { "RECOMP_FB_WINDOW",       "1" },
+        /* A frame that misses its vblank by under 4 ms flips at once
+         * ([lf1], as IronWing): while firing, up to 26 frames in 10 s
+         * missed by a hair and showed for 50 ms instead of 33. */
+        { "RECOMP_LATE_FLIP_MS",    "4" },
         { "RECOMP_PRESENT_ON_CLEAR","1" },
         /* Address space above RAM, tracked page by page, and contiguous
          * blocks kept off the image's pages: both harmless here, and each
@@ -607,6 +611,29 @@ typedef struct MCPXAPUState MCPXAPUState;
 extern MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 extern MCPXAPUState *g_apu_state;
 
+/* Anything else that would end the game: a stack overflow, an illegal
+ * instruction, a divide by zero. The handler above reports only access
+ * violations, and two runs had closed with nothing in the log (2026-12-23).
+ * Runs once nothing else handled it; a fast fail (0xC0000409) never gets
+ * here, only its exit code shows it. */
+static LONG WINAPI ksn_unhandled(PEXCEPTION_POINTERS ep)
+{
+    static volatile LONG once;
+    if (InterlockedIncrement(&once) == 1) {
+        HMODULE exe = GetModuleHandleW(NULL);
+        fprintf(stderr, "[CRASH] unhandled exception 0x%08lX at RIP=0x%llX (rva 0x%llX) thread %lu\n",
+                (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                (unsigned long long)ep->ContextRecord->Rip,
+                (unsigned long long)(ep->ContextRecord->Rip - (DWORD64)(uintptr_t)exe),
+                GetCurrentThreadId());
+        fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
+                g_eax, g_ecx, g_edx, g_esp);
+        fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n", g_ebx, g_esi, g_edi);
+        fflush(stderr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
@@ -687,6 +714,29 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
 
 /* ── WinMain ───────────────────────────────────────────────── */
 
+/* Each start keeps the last play's xbox_kernel.log as logs\xbox_kernel.1.log,
+ * up to 20 plays back, so a log for a bug report isn't lost to the next
+ * start. Run before xbox_kernel_init, which opens the log afresh. And while
+ * the game runs, Windows mustn't blank the screen or sleep: pad-only play
+ * and long movies send no input it counts. (As in Exonerated; both ideas
+ * from ClydeyEXE's uc2-recomp, MIT; written here.) */
+static void port_session_start(void)
+{
+    char from[64], to[64];
+    int i;
+    if (GetFileAttributesA("xbox_kernel.log") != INVALID_FILE_ATTRIBUTES) {
+        CreateDirectoryA("logs", NULL);
+        DeleteFileA("logs\\xbox_kernel.20.log");
+        for (i = 19; i >= 1; i--) {
+            snprintf(from, sizeof from, "logs\\xbox_kernel.%d.log", i);
+            snprintf(to, sizeof to, "logs\\xbox_kernel.%d.log", i + 1);
+            MoveFileA(from, to);
+        }
+        MoveFileA("xbox_kernel.log", "logs\\xbox_kernel.1.log");
+    }
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                    LPSTR lpCmdLine, int nCmdShow)
 {
@@ -730,6 +780,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
     SymInitialize(GetCurrentProcess(), NULL, TRUE);
     AddVectoredExceptionHandler(1, veh_handler);
+    SetUnhandledExceptionFilter(ksn_unhandled);
 
     /* Step 1: Load XBE */
     ksn_default_env();
@@ -766,7 +817,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         MessageBoxA(NULL, "Could not find the game files.\n\n"
                     KSN_APP " needs your own copy of Murakumo: Renegade Mech "
                     "Pursuit (original Xbox, North American release). Put its files (default.xbe and "
-                    "its media folder) in a folder named 'game' next to this program, "
+                    "its data and link folders) in a folder named 'game' next to this program, "
                     "or set RECOMP_GAME_DIR.",
                     KSN_APP, MB_ICONERROR);
         return 1;
@@ -829,6 +880,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 3: Initialize Xbox kernel */
     printf("Initializing Xbox kernel replacement...\n");
+    port_session_start();
     xbox_kernel_init();
 
     /* Step 4: Set game directory for file I/O path translation */

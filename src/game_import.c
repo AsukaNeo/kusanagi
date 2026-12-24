@@ -258,12 +258,12 @@ static int import_xbe(const char *exe_dir, const char *xbe_path, char *game_dir,
         snprintf(dir, sizeof dir, "%s", xbe_path);
     if ((slash = strrchr(dir, '\\')) != NULL)
         *slash = 0;
-    snprintf(data, sizeof data, "%s\\media", dir);
+    /* Murakumo's disc holds default.xbe with "data" and "link" folders. */
+    snprintf(data, sizeof data, "%s\\data", dir);
     if (GetFileAttributesA(data) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxA(NULL, "The game's \"media\" folder is missing next to default.xbe.\n\n"
-                    "Use the complete files from your disc (default.xbe together with "
-                    "its media folder), or choose the disc image (.iso) instead.",
-                    TITLE, MB_ICONERROR);
+        error_box("The game's \"data\" folder is missing next to default.xbe.\n\n"
+                  "Use the complete files from your disc (default.xbe together with "
+                  "its data and link folders), or choose the disc image (.iso) instead.");
         return 0;
     }
     /* Used where it is, and remembered, rather than copied. */

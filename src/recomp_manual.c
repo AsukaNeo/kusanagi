@@ -296,6 +296,7 @@ extern void xbox_GuestCpuAcquire(void);
 extern void xbox_GuestCpuBlocked(void);
 extern int  xbox_IrqlThisThreadBlocksDpcs(void);
 
+extern void (*g_xbox_wait_hook)(int begin);
 static CRITICAL_SECTION s_pass_lock;
 static volatile LONG s_pass_ready;
 static volatile DWORD s_pass_owner;
@@ -303,14 +304,119 @@ static int s_pass_depth;
 static volatile LONG s_pass_waits;
 static __declspec(thread) int t_pass_bypass;
 static __declspec(thread) int t_mwidle;
+static volatile LONG s_border;
+static __declspec(thread) int t_vsync;
+static int s_mwidle_free;
+
+/* CRI's force unlock (0x0013C370), before a file open, bounded.
+ *
+ * The title's loop is "while GetThreadPriority(self) == 15: leave; n++",
+ * returning n so the caller can lock n times again afterwards. Leave
+ * (0x00130660) restores the priority only when CRI's global nesting count
+ * (0x20B984) falls to exactly 0. With the count already at 0 or below, every
+ * leave takes it further down and the loop never ends: the vsync thread
+ * spun at time-critical priority, querying its priority hundreds of millions
+ * of times (about one boot in 14, 2026-12-22). Here it leaves only while
+ * the count is above 0; a thread still at 15 after that drops to normal
+ * priority, and that is logged. */
+extern void sub_0012A125(void);   /* GetThreadPriority(h), stdcall */
+extern void sub_0012A0D3(void);   /* SetThreadPriority(h, p), stdcall */
+extern void sub_00136530(void);   /* CRI leave */
+static int32_t guest_get_priority_self(void)
+{
+    g_esp -= 4; MEM32(g_esp) = 0xFFFFFFFEu;          /* NtCurrentThread() */
+    g_esp -= 4; MEM32(g_esp) = 0x0013C37Au;          /* return address */
+    sub_0012A125();
+    return (int32_t)g_eax;
+}
+static void guest_set_priority_self(int32_t prio)
+{
+    g_esp -= 4; MEM32(g_esp) = (uint32_t)prio;
+    g_esp -= 4; MEM32(g_esp) = 0xFFFFFFFEu;
+    g_esp -= 4; MEM32(g_esp) = 0x0013C37Au;
+    sub_0012A0D3();
+}
+extern void sub_0013C370_gen(void);
+void sub_0013C370(void)
+{
+    static volatile LONG warned;
+    static int off = -1;
+    uint32_t esi_saved = g_esi, n = 0;
+
+    if (off < 0) off = getenv("KSN_FORCE_UNLOCK") && getenv("KSN_FORCE_UNLOCK")[0] == '0';
+    if (off) { sub_0013C370_gen(); return; }
+
+    while (guest_get_priority_self() == 15 && (int32_t)MEM32(0x20B984) > 0 && n < 256) {
+        g_esp -= 4; MEM32(g_esp) = 0x0013C384u;
+        sub_00136530();
+        n++;
+    }
+    if (guest_get_priority_self() == 15) {
+        if (InterlockedIncrement(&warned) <= 5)
+            fprintf(stderr, "[KSN] CRI force unlock: thread %lu still at 15 after %u leaves,"
+                            " nesting %d, saved priority %d: back to normal\n",
+                    GetCurrentThreadId(), n, (int)(int32_t)MEM32(0x20B984),
+                    (int)(int32_t)MEM32(0x2CA300));
+        if ((int32_t)MEM32(0x20B984) < 0)
+            MEM32(0x20B984) = 0;
+        guest_set_priority_self(0);
+    }
+    g_esi = esi_saved;
+    g_eax = n;
+    g_esp += 4;                                      /* ret */
+}
 
 /* The middleware-idle thread (0x1307B0) runs passes too, but for main:
  * main holds a start or stop and pushes it across its border
  * (sub_00130690, "adxm_goto_mwidle_border"), waiting for it. It goes
  * straight in; making it wait deadlocked every boot. */
+/* [ic1] CRI's idle counter thread (0x130700, priority 2):
+ * "while (!stop) count++" on 0x20B98C, resumed when a thread enters CRI's
+ * section and suspended when it leaves. Nothing reads the count. On the
+ * console it ran only when nothing above priority 2 was ready; here it held
+ * the guest CPU for a whole quantum at each turn, and a game left with it
+ * resumed ran at 1 to 7 fps (4 boots in 10, 2026-12-23). It sleeps instead,
+ * off the CPU, until the stop flag (0x20B9A4) is set; its acquire is where a
+ * suspend parks it. KSN_IDLE_SPIN=1 keeps the spin. */
+extern void sub_00130700_gen(void);
+void sub_00130700(void)
+{
+    static int spin = -1;
+    if (spin < 0) spin = getenv("KSN_IDLE_SPIN") && getenv("KSN_IDLE_SPIN")[0] == '1';
+    while (!spin && MEM32(0x20B9A4) == 0) {
+        int held = xbox_GuestCpuRelease(0 /* XBOX_GUEST_CPU_KERNEL */, 0);
+        Sleep(2);
+        if (held)
+            xbox_GuestCpuAcquire();
+    }
+    sub_00130700_gen();
+}
+
 void sub_001307B0_enter(void)
 {
     t_mwidle = 1;
+}
+
+/* [mw1] ... but only while main is in that push. On its own rounds the
+ * idle thread takes the lock like the others: running a pass beside the
+ * server's, it once read through a bad pointer (0x74000010, 2026-12-23).
+ * KSN_MWIDLE_LOCK=0 lets it in always, as before. */
+/* [mw2] The vsync thread (0x130B70) runs at 16, above the idle thread's
+ * 15 in that push, so on the console it ran through it, and the idle
+ * thread's pass waits on its work. Held out by main's lock, it never ran and
+ * the three waited on each other (1 boot in 6, 2026-12-23). It goes in too
+ * while main is in the push. */
+void sub_00130B70_enter(void)
+{
+    t_vsync = 1;
+}
+
+extern void sub_00130690_gen(void);
+void sub_00130690(void)
+{
+    InterlockedIncrement(&s_border);
+    sub_00130690_gen();
+    InterlockedDecrement(&s_border);
 }
 
 static void pass_take(void)
@@ -321,7 +427,9 @@ static void pass_take(void)
         s_pass_depth++;
         return;
     }
-    if (!s_pass_ready || t_mwidle || xbox_IrqlThisThreadBlocksDpcs()) {
+    if (!s_pass_ready || (t_mwidle && (s_border > 0 || s_mwidle_free))
+        || (t_vsync && s_border > 0)
+        || xbox_IrqlThisThreadBlocksDpcs()) {
         t_pass_bypass++;
         return;
     }
@@ -334,7 +442,27 @@ static void pass_take(void)
             xbox_GuestCpuRelease(0 /* XBOX_GUEST_CPU_KERNEL */, 0);
             xbox_GuestCpuBlocked();
         }
-        EnterCriticalSection(&s_pass_lock);
+        {   /* a wait past 3 s names the owner, once per wait (diagnostic) */
+            DWORD t0 = GetTickCount();
+            int told = 0;
+            while (!TryEnterCriticalSection(&s_pass_lock)) {
+                if ((t_mwidle || t_vsync) && s_border > 0) {   /* [mw1] main now waits on us */
+                    if (held)
+                        xbox_GuestCpuAcquire();
+                    t_pass_bypass++;
+                    return;
+                }
+                Sleep(1);
+                if (!told && GetTickCount() - t0 > 3000) {
+                    told = 1;
+                    fprintf(stderr, "[KSN] CRI pass: thread %lu waited 3 s for thread %lu"
+                                    " (depth %d), CRI count %d nesting %d\n",
+                            (unsigned long)me, (unsigned long)s_pass_owner, s_pass_depth,
+                            (int)MEM32(0x20EAF0), (int)(int32_t)MEM32(0x20B984));
+                    fflush(stderr);
+                }
+            }
+        }
         if (held)
             xbox_GuestCpuAcquire();
     }
@@ -352,6 +480,62 @@ static void pass_give(void)
     } else if (t_pass_bypass > 0) {
         t_pass_bypass--;
     }
+}
+
+/* [wh1] A thread blocked in a kernel wait lets go of the pass lock and
+ * takes it back after, at the same depth. The lock stands for CRI's
+ * priority-15 section, which on the console kept other threads off the CPU
+ * only while its holder ran: blocked, it kept no one out. The vsync thread
+ * (0x130B70) waits on an event inside the section, and holding the lock
+ * there left main and the server waiting on it for good (3 boots in 10 after
+ * the toolkit's file opens got faster, 2026-12-23). Called with the guest
+ * CPU let go, so the take blocks on the host only. */
+static __declspec(thread) int t_pass_parked;
+static void pass_wait_hook(int begin)
+{
+    if (begin) {
+        if (s_pass_owner == GetCurrentThreadId()) {
+            t_pass_parked = s_pass_depth;
+            s_pass_depth = 0;
+            s_pass_owner = 0;
+            LeaveCriticalSection(&s_pass_lock);
+        }
+    } else if (t_pass_parked) {
+        EnterCriticalSection(&s_pass_lock);
+        s_pass_owner = GetCurrentThreadId();
+        s_pass_depth = t_pass_parked;
+        t_pass_parked = 0;
+    }
+}
+
+/* [fs1] CRI's file open step (0x001388F0), run by the server for each
+ * file slot (0x2BE780, 0x154 bytes) waiting to open, divides the file size
+ * by the slot's sector size (+8). Main fills a slot in steps: 0x137AE0
+ * marks it, 0x138030 then writes 0x800 there. A server round between the
+ * two saw a slot ready to open with a sector size of 0 and the game closed
+ * on a divide by zero (0xC0000094, 3 boots in 64, 2026-12-23). A slot
+ * without its sector size waits for the next round. */
+extern void sub_001388F0_gen(void);
+extern int xbox_KernelNoYield(int on);
+static int s_fs_no_yield = 1;   /* KSN_FS_NOYIELD=0 turns [ny1] off */
+void sub_001388F0(void)
+{
+    uint32_t slot = MEM32(g_esp + 4);
+    if (slot && MEM32(slot + 8) == 0) {
+        static volatile LONG told;
+        if (InterlockedIncrement(&told) <= 5)
+            fprintf(stderr, "[KSN] CRI file slot %08X not filled in yet: next round\n", slot);
+        g_esp += 4;                                  /* ret */
+        return;
+    }
+    /* [ny1] The guard above was not enough (2 boots in 24): the main
+     * thread ran inside the open's own kernel calls and zeroed the size
+     * between this check and the divide. The server runs the step through
+     * without letting anyone in at a quick kernel call, as on the console. */
+    int was = s_fs_no_yield ? xbox_KernelNoYield(1) : 0;
+    sub_001388F0_gen();
+    if (s_fs_no_yield)
+        xbox_KernelNoYield(was);
 }
 
 extern void sub_001368C0_gen(void);
@@ -405,11 +589,61 @@ void sub_00135FB0_enter(void)
     fprintf(stderr, "\n");
 }
 
+/* [pw1] D3D's pushbuffer wait (0x001C1700) measures the GPU's distance to
+ * a placeholder NOP from DMA GET; 8 KB or more away, it patches it into a
+ * NOP with data 5, clears the event at device+0x1964 and sleeps on it, with
+ * no timeout and no second look. Only that NOP's interrupt sets it. When the
+ * walker had read the placeholder before the patch landed, the interrupt
+ * never came and the game froze with the GPU idle (about 1 boot in 25,
+ * 2026-12-23). A watchdog sets the event, as the interrupt would have, once
+ * main has waited 200 ms, the event is still clear and the FIFO is empty
+ * (GET == PUT): the GPU has read everything, so all the space D3D wants is
+ * free. KSN_PB_WATCHDOG=0 turns it off. */
+static volatile ULONGLONG s_pbwait_since;
+extern void sub_001C1700_gen(void);
+void sub_001C1700(void)
+{
+    s_pbwait_since = GetTickCount64();
+    sub_001C1700_gen();
+    s_pbwait_since = 0;
+}
+
+static DWORD WINAPI pb_watchdog(LPVOID arg)
+{
+    static LONG told;
+    (void)arg;
+    for (;;) {
+        ULONGLONG since = s_pbwait_since;
+        Sleep(20);
+        if (since && since == s_pbwait_since && GetTickCount64() - since > 200) {
+            uint32_t dev = MEM32(0x1CD8C8), regs, ev;
+            if (!dev)
+                continue;
+            regs = MEM32(dev + 0x17BC);
+            ev = dev + 0x1964;
+            if (regs && MEM32(ev + 4) == 0 && MEM32(regs + 0x40) == MEM32(regs + 0x44)) {
+                MEM32(ev + 4) = 1;
+                if (InterlockedIncrement(&told) <= 5)
+                    fprintf(stderr, "[KSN] pushbuffer wait: GPU idle at %08X and no interrupt"
+                                    " after %llu ms: event set\n", MEM32(regs + 0x44),
+                            (unsigned long long)(GetTickCount64() - since));
+            }
+        }
+    }
+    return 0;
+}
+
 void ksn_manual_init(void)
 {
+    s_fs_no_yield = !getenv("KSN_FS_NOYIELD") || getenv("KSN_FS_NOYIELD")[0] != '0';
+    if (!getenv("KSN_PB_WATCHDOG") || getenv("KSN_PB_WATCHDOG")[0] != '0')
+        CloseHandle(CreateThread(NULL, 0, pb_watchdog, NULL, 0, NULL));
     if (getenv("KSN_CRI_PASS") == NULL || getenv("KSN_CRI_PASS")[0] != '0') {
         InitializeCriticalSection(&s_pass_lock);
+        s_mwidle_free = getenv("KSN_MWIDLE_LOCK") && getenv("KSN_MWIDLE_LOCK")[0] == '0';
         s_pass_ready = 1;
+        if (!getenv("KSN_PASS_WAIT") || getenv("KSN_PASS_WAIT")[0] != '0')
+            g_xbox_wait_hook = pass_wait_hook;
     }
     extern void (*g_xbox_spin_wait_hook)(uint32_t va);
     g_xbox_spin_wait_hook = ksn_spin_wait_hook;
