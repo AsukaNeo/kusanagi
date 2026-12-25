@@ -136,6 +136,11 @@ static void ksn_default_env(void)
          * loading-screen thread runs below normal priority and must not draw
          * while the main thread waits in D3D's BlockOnFence. */
         { "RECOMP_GUEST_LOCK",      "1" },
+        /* [wo1] At a vblank, CRI's vsync thread (priority 1) advances the
+         * movie clock before the main thread (0) asks for a frame, as the
+         * console's dispatcher orders them. Raced, about half the boots
+         * played movies at 22-26 fps with a step back every few flips. */
+        { "RECOMP_WAKE_ORDER",      "4" },
         { "RECOMP_VBLANK",          "1" },   /* the intro waits on vblank */
         { "RECOMP_AC97_READY",      "1" },   /* APU: audio, voice stops */
         { "RECOMP_CONTIG_QUARANTINE", "512" }, /* freed contiguous blocks rest before reuse: late GPU writes land in DirectSound otherwise (UC2) */

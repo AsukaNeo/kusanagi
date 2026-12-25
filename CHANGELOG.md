@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Movies play smoothly at their full 30 fps. In about half the starts they
+  ran at 22 to 26 fps and stepped back a frame every few flips: the game
+  asked for the next movie frame a moment too early.
+- The Direct3D 11 renderer draws on the GPU again; a shader error had left
+  everything to the much slower software renderer.
+
 ## 0.1.0-alpha (2026-12-24)
 
 The first test release. The menus and missions play, with music, speech and
