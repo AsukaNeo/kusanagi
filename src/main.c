@@ -255,28 +255,24 @@ static void ksn_default_env(void)
          * up for exactly n: 5 at 155 Hz, 4 at 120, 2 at 60. The game then
          * runs at refresh / n frames a second, its speed off by as much:
          * 31 at 155 Hz, 3% fast. Only within 5%; otherwise (165 Hz: 27.5 or
-         * 33) the 60 Hz clock stays. KSN_EVEN_FRAMES=0 turns it off. */
+         * 33) the 60 Hz clock stays. The toolkit picks the ratio for the
+         * monitor the window is on, and drops to the clock under variable
+         * refresh, where the display already shows each frame as it comes
+         * ([vc2], RECOMP_VBLANK_SYNC_RATIO=even30). KSN_EVEN_FRAMES=0 turns
+         * it off. */
         if (!getenv("RECOMP_VBLANK_HZ") && !getenv("RECOMP_VBLANK_SYNC_RATIO")
             && !(getenv("KSN_EVEN_FRAMES") && !strcmp(getenv("KSN_EVEN_FRAMES"), "0"))) {
-            DEVMODEA dm;
-            memset(&dm, 0, sizeof dm);
-            dm.dmSize = sizeof dm;
-            if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)
-                && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 360) {
-                int hz = (int)dm.dmDisplayFrequency;
-                int n = (hz + 15) / 30;
-                double speed = (double)hz / (30.0 * n);
-                if (n >= 2 && speed >= 0.95 && speed <= 1.05) {
-                    snprintf(val, sizeof val, "%d", (2 * hz + n / 2) / n);
-                    _putenv_s("RECOMP_VBLANK_HZ", val);
-                    snprintf(val, sizeof val, "2/%d", n);
-                    _putenv_s("RECOMP_VBLANK_SYNC_RATIO", val);
-                    if (!getenv("RECOMP_VBLANK_SYNC"))
-                        _putenv_s("RECOMP_VBLANK_SYNC", "1");
-                    fprintf(stderr, "[BOOT] even frames: %d Hz display, a frame every %d"
-                                    " refreshes (%.1f a second)\n", hz, n, (double)hz / n);
-                }
-            }
+            _putenv_s("RECOMP_VBLANK_SYNC_RATIO", "even30");
+            if (!getenv("RECOMP_VBLANK_SYNC"))
+                _putenv_s("RECOMP_VBLANK_SYNC", "1");
+            fprintf(stderr, "[BOOT] even frames: on\n");
+        }
+        /* [sx1] KSN_60FPS=1: the experimental 60 frames a second (recomp_manual.c). */
+        if (getenv("KSN_60FPS") && getenv("KSN_60FPS")[0] == '1' && !getenv("RECOMP_SWAP_INTERVAL_MAX")) {
+            _putenv_s("RECOMP_SWAP_INTERVAL_MAX", "1");
+            fprintf(stderr, "[BOOT] 60 fps (experimental)%s\n",
+                    getenv("KSN_60FPS_STEP") && getenv("KSN_60FPS_STEP")[0] == '0'
+                        ? ", world steps as at 30" : "");
         }
     }
 }

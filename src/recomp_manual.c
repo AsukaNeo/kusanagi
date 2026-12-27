@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>   /* [sx1] getenv */
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -87,8 +88,36 @@ extern ptrdiff_t g_xbox_mem_offset;
  *       g_eax = result;
  *   }
  */
+/* [sx1] KSN_60FPS=1 (experimental, off by default): 60 frames a second.
+ * The game swaps every second vblank and steps its world by the swap record
+ * D3D hands its swap callback (sub_0001E600 stores MissedVBlanks at
+ * obj+0x48; sub_00081590 steps base * (1 + missed / 2), so on time is 2
+ * vblanks and each one missed half a step more). The toolkit swaps at
+ * interval 1 instead (RECOMP_SWAP_INTERVAL_MAX=1), and the callback is told
+ * one vblank fewer missed: on time at 1 vblank reads -1, half a step.
+ * KSN_60FPS_STEP=0 leaves the record as it is, to measure the difference. */
+extern void sub_0001E600(void);
+static void ksn_swap_cb_60(void)
+{
+    uint32_t sd = MEM32(g_esp + 4);      /* D3DSWAPDATA *: +8 MissedVBlanks */
+    uint32_t missed = MEM32(sd + 8);
+    MEM32(sd + 8) = missed - 1;
+    sub_0001E600();
+    MEM32(sd + 8) = missed;
+}
+static int ksn_sixty(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("KSN_60FPS") && getenv("KSN_60FPS")[0] == '1'
+             && !(getenv("KSN_60FPS_STEP") && getenv("KSN_60FPS_STEP")[0] == '0');
+    return on;
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+    if (xbox_va == 0x0001E600u && ksn_sixty())                     /* [sx1] */
+        return ksn_swap_cb_60;
     /*
      * TODO: Add your overrides here. Examples:
      *

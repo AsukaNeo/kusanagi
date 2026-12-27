@@ -6,7 +6,14 @@
   now stays on screen for the same number of refreshes (5 at 155 Hz, 5 at
   144 Hz) instead of alternating, which read as judder. The game then runs
   up to 5% faster or slower (31 fps at 155 Hz). Movies keep their usual
-  timing. `KSN_EVEN_FRAMES=0` turns it off.
+  timing. `KSN_EVEN_FRAMES=0` turns it off. It follows the monitor the
+  window is on.
+- Fullscreen on a G-Sync / FreeSync display: frames now reach the screen
+  evenly (16.7 ms apart, at 60 Hz) instead of 23 to 43 ms apart. 30 fps is
+  under the display's variable-refresh range, so each frame is shown twice.
+  Off with frame generation on; `RECOMP_VRR=0` turns it off.
+- Experimental: `KSN_60FPS=1` asks the game for 60 frames a second, with the
+  world kept at its normal speed. Most PCs can't hold it in missions yet.
 
 ## 0.1.0-alpha (2026-12-24)
 
