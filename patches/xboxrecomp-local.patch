@@ -9091,10 +9091,10 @@ index 0000000..0a9db7c
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..576a7eb
+index 0000000..044d120
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4916 @@
+@@ -0,0 +1,4928 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -12944,7 +12944,15 @@ index 0000000..576a7eb
 +    /* Constant alpha: D3D11 has none, so the blend factor carries the
 +     * constant's alpha in all four channels (the draw sets it so; see
 +     * blend_uses_constant_alpha). Aggressive Inline's glows blend so. */
++#ifdef NV2A_VK_CONSTANT_ALPHA
++    /* [ca1] On Vulkan the constant alpha is a factor of its own, so it mixes
++     * with the constant colour (Murakumo: source 1 - constant alpha,
++     * destination constant colour, 12% of a mission's draws, all on the CPU
++     * rasteriser before). */
++    case 0x8003: return D3D11_BLEND_VK_CONSTANT_ALPHA; case 0x8004: return D3D11_BLEND_VK_INV_CONSTANT_ALPHA;
++#else
 +    case 0x8003: return D3D11_BLEND_BLEND_FACTOR; case 0x8004: return D3D11_BLEND_INV_BLEND_FACTOR;
++#endif
 +    default: return (D3D11_BLEND)0;
 +    }
 +}
@@ -12976,9 +12984,11 @@ index 0000000..576a7eb
 +    }
 +    if (state.blend_enable && (!target.SrcBlend || !target.DestBlend)) return false;
 +    /* One blend factor: the constant's colour and its alpha cannot both be used. */
++#ifndef NV2A_VK_CONSTANT_ALPHA                          /* [ca1] Vulkan has both */
 +    if (state.blend_enable && blend_uses_constant_alpha(state) &&
 +        (state.blend_source == 0x8001 || state.blend_source == 0x8002 ||
 +         state.blend_destination == 0x8001 || state.blend_destination == 0x8002)) return false;
++#endif
 +    if (!state.blend_enable) target.SrcBlend = target.DestBlend = target.SrcBlendAlpha = target.DestBlendAlpha = D3D11_BLEND_ONE;
 +    target.BlendOpAlpha = target.BlendOp;
 +    const std::array<uint32_t,7> key = {(uint32_t)target.BlendEnable, (uint32_t)target.SrcBlend,
@@ -13866,8 +13876,10 @@ index 0000000..576a7eb
 +        sampler_states[stage] = samplers[stage].Get();
 +    }
 +    float blend_color[4]; nv_cpu_unpack_argb(state->blend_constant, blend_color);
++#ifndef NV2A_VK_CONSTANT_ALPHA                          /* [ca1] Vulkan reads the alpha itself */
 +    if (blend_uses_constant_alpha(*state))
 +        blend_color[0] = blend_color[1] = blend_color[2] = blend_color[3];
++#endif
 +    context->OMSetRenderTargets(1, &target, depth ? depth->view.Get() : nullptr);
 +    context->OMSetDepthStencilState(depth_state.Get(), state->stencil_reference & 255u); context->OMSetBlendState(blending.Get(), blend_color, ~0u);
 +    context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
@@ -22611,10 +22623,10 @@ index 0000000..96cff86
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..c7d3349
+index 0000000..54f2fb7
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2860 @@
+@@ -0,0 +1,2862 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -23909,6 +23921,8 @@ index 0000000..c7d3349
 +    case D3D11_BLEND_SRC_ALPHA_SAT: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
 +    case D3D11_BLEND_BLEND_FACTOR: return VK_BLEND_FACTOR_CONSTANT_COLOR;
 +    case D3D11_BLEND_INV_BLEND_FACTOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
++    case D3D11_BLEND_VK_CONSTANT_ALPHA: return VK_BLEND_FACTOR_CONSTANT_ALPHA;          /* [ca1] */
++    case D3D11_BLEND_VK_INV_CONSTANT_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
 +    default: return VK_BLEND_FACTOR_ONE;
 +    }
 +}
@@ -25477,10 +25491,10 @@ index 0000000..c7d3349
 +} /* namespace vkimpl */
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.h b/src/kernel/vk/nv2a_vk_d3d11.h
 new file mode 100644
-index 0000000..72eaebf
+index 0000000..20b6ccb
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.h
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,356 @@
 +/*
 + * nv2a_vk_d3d11.h - the part of Direct3D 11 that nv2a_gpu_d3d11.cpp uses,
 + * carried out on Vulkan (RECOMP_PB_BACKEND=vulkan).
@@ -25576,7 +25590,11 @@ index 0000000..72eaebf
 +    D3D11_BLEND_INV_SRC_COLOR = 4, D3D11_BLEND_SRC_ALPHA = 5, D3D11_BLEND_INV_SRC_ALPHA = 6,
 +    D3D11_BLEND_DEST_ALPHA = 7, D3D11_BLEND_INV_DEST_ALPHA = 8, D3D11_BLEND_DEST_COLOR = 9,
 +    D3D11_BLEND_INV_DEST_COLOR = 10, D3D11_BLEND_SRC_ALPHA_SAT = 11, D3D11_BLEND_BLEND_FACTOR = 14,
-+    D3D11_BLEND_INV_BLEND_FACTOR = 15 };
++    D3D11_BLEND_INV_BLEND_FACTOR = 15,
++    /* [ca1] Vulkan has the constant's alpha as a factor of its own beside its
++     * colour, as the NV2A and GL do; Direct3D 11 has one blend factor. */
++    D3D11_BLEND_VK_CONSTANT_ALPHA = 100, D3D11_BLEND_VK_INV_CONSTANT_ALPHA = 101 };
++#define NV2A_VK_CONSTANT_ALPHA 1
 +enum D3D11_BLEND_OP { D3D11_BLEND_OP_ADD = 1, D3D11_BLEND_OP_SUBTRACT = 2, D3D11_BLEND_OP_REV_SUBTRACT = 3,
 +    D3D11_BLEND_OP_MIN = 4, D3D11_BLEND_OP_MAX = 5 };
 +enum D3D11_COLOR_WRITE_ENABLE { D3D11_COLOR_WRITE_ENABLE_RED = 1, D3D11_COLOR_WRITE_ENABLE_GREEN = 2,

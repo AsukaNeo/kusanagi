@@ -151,6 +151,23 @@ static void ksn_default_env(void)
         { "RECOMP_USB_PORT",        "2" },
         { "RECOMP_KEYBOARD",        "1" },
         { "RECOMP_PB_EXEC",         "1" },   /* the NV2A executor draws */
+        /* [kt1] D3D's KickOff (sub_001C1BA0) sets 0x100410 bit 16 and spins
+         * until the executor clears it: the game thread sat there in 82% of
+         * samples while the walker idled, the two taking turns. The kick trap
+         * answers at once (as AgesGT, Biker 2, Titanium Legion). Alone it lost
+         * pushbuffer sync within a minute: the early fence told D3D the ring
+         * was read before the walk, and it was overwritten. With the fence
+         * after execution, none in the soak runs. At interval 1 a mission
+         * went from 37-51 to 49-53 fps; the game thread from 98% to 56%. */
+        { "RECOMP_KICK_TRAP",       "1" },
+        { "RECOMP_FENCE_LATE",      "1" },
+        /* [16g] 16-bit colour targets on the GPU only. The shadow-map pass
+         * renders depth with a dummy R5G6B5 colour target ([sh2]); without
+         * this every one of its draws went to the CPU rasteriser, about
+         * 550,000 a mission run. With it 7,700 remain (lines), and late frames
+         * fell from 11-44 to 3-7 per 600. Nothing reads those targets back on
+         * the CPU; the mission looked the same. RECOMP_GPU_16BIT=0 undoes it. */
+        { "RECOMP_GPU_16BIT",       "1" },
         { "RECOMP_FB_WINDOW",       "1" },
         /* A frame that misses its vblank by under 4 ms flips at once
          * ([lf1], as IronWing): while firing, up to 26 frames in 10 s

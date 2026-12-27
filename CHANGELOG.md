@@ -14,6 +14,10 @@
   Off with frame generation on; `RECOMP_VRR=0` turns it off.
 - Experimental: `KSN_60FPS=1` asks the game for 60 frames a second, with the
   world kept at its normal speed. Most PCs can't hold it in missions yet.
+- Fewer hitches in missions: the game no longer waits on the GPU thread
+  after every batch of commands, and the shadow pass and one glow effect
+  are drawn on the GPU instead of the CPU. Late frames went from up to 44 to
+  about 5 in 600, and with `KSN_60FPS=1` missions now reach 50-56 fps.
 
 ## 0.1.0-alpha (2026-12-24)
 
