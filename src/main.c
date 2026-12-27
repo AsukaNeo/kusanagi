@@ -245,6 +245,39 @@ static void ksn_default_env(void)
                 _putenv_s("RECOMP_VBLANK_HZ", val);
             }
         }
+        /* [vc1] Even frames. The game shows a frame every second vblank,
+         * 30 a second, and steps its world by the vblanks each one took
+         * (sub_00081590: the step times 1 + missed / 2, from D3D's swap
+         * record). On a 60 Hz clock a 155 Hz display showed those frames
+         * for 5 refreshes or 6, unevenly: judder however steady the game.
+         * Instead the guest vblank follows the display's, 2 in every n
+         * refreshes (n = the refresh rate / 30, rounded), so each frame stays
+         * up for exactly n: 5 at 155 Hz, 4 at 120, 2 at 60. The game then
+         * runs at refresh / n frames a second, its speed off by as much:
+         * 31 at 155 Hz, 3% fast. Only within 5%; otherwise (165 Hz: 27.5 or
+         * 33) the 60 Hz clock stays. KSN_EVEN_FRAMES=0 turns it off. */
+        if (!getenv("RECOMP_VBLANK_HZ") && !getenv("RECOMP_VBLANK_SYNC_RATIO")
+            && !(getenv("KSN_EVEN_FRAMES") && !strcmp(getenv("KSN_EVEN_FRAMES"), "0"))) {
+            DEVMODEA dm;
+            memset(&dm, 0, sizeof dm);
+            dm.dmSize = sizeof dm;
+            if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)
+                && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 360) {
+                int hz = (int)dm.dmDisplayFrequency;
+                int n = (hz + 15) / 30;
+                double speed = (double)hz / (30.0 * n);
+                if (n >= 2 && speed >= 0.95 && speed <= 1.05) {
+                    snprintf(val, sizeof val, "%d", (2 * hz + n / 2) / n);
+                    _putenv_s("RECOMP_VBLANK_HZ", val);
+                    snprintf(val, sizeof val, "2/%d", n);
+                    _putenv_s("RECOMP_VBLANK_SYNC_RATIO", val);
+                    if (!getenv("RECOMP_VBLANK_SYNC"))
+                        _putenv_s("RECOMP_VBLANK_SYNC", "1");
+                    fprintf(stderr, "[BOOT] even frames: %d Hz display, a frame every %d"
+                                    " refreshes (%.1f a second)\n", hz, n, (double)hz / n);
+                }
+            }
+        }
     }
 }
 
@@ -526,6 +559,33 @@ extern void xbe_entry_point(void);
  *
  * Requires linking dbghelp and keeping the .pdb beside the .exe.
  */
+/* [vc1] Movies: while one plays, the guest vblank goes back to the console's
+ * 60 Hz, so the movies play exactly as they did before even frames (the
+ * movie fix, [wo1]). Their 30 frames a second come from CRI's own clock,
+ * and 31 flips a second could repeat one now and then; a dump of 240 movie
+ * flips showed no difference either way (the 14-17 repeats are the movie's
+ * own still frames), so this is caution, not a measured fix. A movie streams through
+ * CRI's stream handle at 0x2C8D60 with its 1.5 MB buffer (0x16D800; the
+ * mission's music uses the same handle with 0x3D800), active while +8 is
+ * set: found by comparing memory in movies, menus and missions. */
+extern void xbox_VblankSyncHold(int hold);
+static DWORD WINAPI ksn_movie_watch(LPVOID unused)
+{
+    const volatile uint32_t *h;
+    int was = 0;
+    (void)unused;
+    h = (const volatile uint32_t *)((uint8_t *)g_xbox_mem_offset + 0x2C8D60u);
+    for (;;) {
+        int movie = h[0] == 0x16D800u && h[2] != 0;
+        if (movie != was) {
+            was = movie;
+            xbox_VblankSyncHold(movie);
+            fprintf(stderr, "[KSN] even frames: %s\n", movie ? "off for a movie" : "on");
+        }
+        Sleep(20);
+    }
+}
+
 static void print_guest_context(void *rip)
 {
     /* SYMBOL_INFO is variable-length: the name is written past the struct, so
@@ -869,6 +929,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
+    if (getenv("RECOMP_VBLANK_SYNC_RATIO") && strcmp(getenv("RECOMP_VBLANK_SYNC_RATIO"), "1/1"))
+        CloseHandle(CreateThread(NULL, 0, ksn_movie_watch, NULL, 0, NULL));   /* [vc1] */
 
     /* Bring up the emulated APU.
      *

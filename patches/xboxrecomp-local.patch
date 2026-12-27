@@ -3040,7 +3040,7 @@ index ce05198..c36d7d0 100644
 + * the host like RAM. */
 +int guest_vmem_committed(uint32_t va, uint32_t bytes);
 diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
-index 1259d2e..bea7b68 100644
+index 1259d2e..4ae4047 100644
 --- a/src/kernel/kernel.h
 +++ b/src/kernel/kernel.h
 @@ -543,6 +543,16 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count);
@@ -3082,10 +3082,13 @@ index 1259d2e..bea7b68 100644
  int      xbox_GuestCpuWaiting(void);            /* threads queued for it */
  /* Read by RECOMP_BACK_EDGE: a waiter has waited its quantum; the holder
   * hands over at its next loop back edge. Only ever accessed atomically: a
-@@ -1287,6 +1312,27 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
+@@ -1286,7 +1311,29 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
+  * one field per vblank, so its low bit is the field parity that the field pin
   * (port 0x80C0) reports. */
  uint32_t xbox_VblankCount(void);
- 
+-
++void xbox_VblankSyncHold(int hold);   /* [vc1] the guest vblank off the display, on a 60 Hz clock */
++
 +/* [si1] The GPU's software-method interrupt, for a NO_OPERATION with data:
 + * the title's own D3D interrupt handler runs, as on hardware, and this returns
 + * once it has. 1 if the handler claimed it, 0 if it cannot be delivered (no
@@ -3111,7 +3114,7 @@ index 1259d2e..bea7b68 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..dfd666a 100644
+index 2c61727..efdfea6 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -94,8 +94,15 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
@@ -4312,7 +4315,7 @@ index 2c61727..dfd666a 100644
  
  /* A software-method trap (xbox_Nv2aPgraphRaise) latched in PGRAPH: the
   * GPU thread asks, and the timer thread, which has a guest stack and a TIB,
-@@ -3296,87 +3877,56 @@ static void kernel_gpu_trap_tick(void)
+@@ -3296,87 +3877,75 @@ static void kernel_gpu_trap_tick(void)
      }
  }
  
@@ -4332,9 +4335,16 @@ index 2c61727..dfd666a 100644
 -{
 -    return t0_ns + n * 1000000000ull / 60u;
 -}
--
++static LONG s_vsync_last_gen;
+ 
 -static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
--{
++/* [vc1] xbox_VblankSyncHold(1): the guest vblank leaves the display for a
++ * 60 Hz clock until xbox_VblankSyncHold(0). For a title that wants its
++ * console rate for a while, as Kusanagi does while a movie plays (its movies
++ * keep their own clock, not the vblanks). */
++static volatile LONG s_vsync_hold;
++void xbox_VblankSyncHold(int hold)
+ {
 -    static uint64_t t0_ns, count;
 -    static int started;
 -    uint64_t due;
@@ -4361,8 +4371,9 @@ index 2c61727..dfd666a 100644
 -    kernel_vblank_count(kernel_clock_ms());
 -    kernel_vblank_raise();
 -    return 1;
--}
--
++    InterlockedExchange(&s_vsync_hold, hold != 0);
+ }
+ 
 -/* RECOMP_VBLANK without the 60 Hz schedule: v0.14.0's tick, unchanged. On
 - * the timer thread's plain 10 ms loop, so about every 20 ms. */
  static void kernel_vblank_tick(void)
@@ -4371,12 +4382,17 @@ index 2c61727..dfd666a 100644
 -    long long now;
 -
 -    if (kernel_vblank_mode() != XBOX_VBLANK_TICK)
++    int synced;
 +    if (!vblank_enabled())
          return;
 -
 -    now = (long long)GetTickCount64();
 -    if (now < next_ms)
-+    if (vblank_due_in() > 0)
++    synced = s_vsync_on && !s_vsync_hold;
++    /* [vc1] A display vblank is delivered when it comes, not at the clock's
++     * next due time: with a sync ratio the gaps are uneven (2 refreshes,
++     * then 3), and the short ones would wait for the average. */
++    if (vblank_due_in() > 0 && !(synced && s_vsync_gen != s_vsync_last_gen))
          return;
 -    next_ms = now + 16;                       /* ~60 Hz */
 -    /* The rate it really runs at (the 10 ms Sleep makes it nearer 50 Hz),
@@ -4388,8 +4404,8 @@ index 2c61727..dfd666a 100644
 -                (long)g_vblank_total, now - last_ms);
 -        fflush(stderr);
 -        last_ms = now;
-+    if (s_vsync_on) {
-+        static LONG last_gen;
++    if (synced) {
++        LONG last_gen = s_vsync_last_gen;
 +        LONG gen = s_vsync_gen;
 +        LARGE_INTEGER now;
 +        QueryPerformanceCounter(&now);
@@ -4402,13 +4418,15 @@ index 2c61727..dfd666a 100644
 +            /* No real vblank for two periods: the clock goes on alone. */
 +            s_vbl_next = now.QuadPart + s_vbl_period;
 +        } else {
-+            last_gen = gen;
++            s_vsync_last_gen = gen;
 +            s_vbl_next = s_vsync_at + s_vbl_period;
 +        }
 +    } else {
-+        s_vbl_next += s_vbl_period;
-+        if (vblank_due_in() < -4 * s_vbl_period)
-+            s_vbl_next += ((-vblank_due_in()) / s_vbl_period + 1) * s_vbl_period;
++        /* [vc1] Held off the display: the console's 60 Hz. */
++        LONGLONG per = s_vsync_on ? s_vbl_freq.QuadPart / 60 : s_vbl_period;
++        s_vbl_next += per;
++        if (vblank_due_in() < -4 * per)
++            s_vbl_next += ((-vblank_due_in()) / per + 1) * per;
      }
 +    InterlockedIncrement(&g_vblank_total);
 +    InterlockedIncrement(&ke3_vbn);                          /* [ke3] */
@@ -4438,7 +4456,7 @@ index 2c61727..dfd666a 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3417,20 +3967,523 @@ static int kernel_drain_dpcs(int *ran)
+@@ -3417,20 +3986,544 @@ static int kernel_drain_dpcs(int *ran)
           * source, which a guest parked at DISPATCH must not stop. What is
           * queued stays queued for the next tick, as DPCs wait on hardware
           * until the processor drops below DISPATCH. */
@@ -4548,7 +4566,25 @@ index 2c61727..dfd666a 100644
 +    memset(&wv, 0, sizeof wv);
 +    wv.hAdapter = oa.hAdapter;
 +    wv.VidPnSourceId = oa.VidPnSourceId;
-+    fprintf(stderr, "  [NV2A] vblank sync: the guest vblank follows the display's\n");
++    /* [vc1] RECOMP_VBLANK_SYNC_RATIO=<g>/<d>: g guest vblanks for every d of
++     * the display's, spread evenly (2/5: real vblanks 0, 2, 5, 7, 10 ...).
++     * A title that flips every second vblank then shows each frame for
++     * exactly d/g * 2 refreshes: 5 on a 155 Hz display, where a 60 Hz clock
++     * left frames up for 5 refreshes or 6 (judder). Any two guest vblanks in
++     * a row span d/g * 2 real ones, whichever vblank a late frame took.
++     * RECOMP_VBLANK_HZ should be the average rate, the display's rate * g / d,
++     * for the fallback clock. */
++    unsigned ratio_g = 1, ratio_d = 1, real = 0;
++    {
++        const char *r = getenv("RECOMP_VBLANK_SYNC_RATIO");
++        unsigned g, d;
++        if (r && sscanf(r, "%u/%u", &g, &d) == 2 && g && d && g <= d) {
++            ratio_g = g;
++            ratio_d = d;
++        }
++    }
++    fprintf(stderr, "  [NV2A] vblank sync: the guest vblank follows the display's"
++                    " (%u in %u)\n", ratio_g, ratio_d);
 +    fflush(stderr);
 +    InterlockedExchange(&s_vsync_on, 1);
 +    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -4562,6 +4598,9 @@ index 2c61727..dfd666a 100644
 +            Sleep(4);
 +            continue;
 +        }
++        real++;
++        if ((real * ratio_g) / ratio_d == ((real - 1) * ratio_g) / ratio_d)
++            continue;                    /* [vc1] not one of the g in d */
 +        QueryPerformanceCounter(&t);
 +        InterlockedExchange64(&s_vsync_at, t.QuadPart);
 +        InterlockedIncrement(&s_vsync_gen);
@@ -4965,7 +5004,7 @@ index 2c61727..dfd666a 100644
  
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
-@@ -3460,9 +4513,122 @@ int xbox_DpcDrainHere(void)
+@@ -3460,9 +4553,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
   *
@@ -5090,7 +5129,7 @@ index 2c61727..dfd666a 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3473,18 +4639,19 @@ static void bridge_KeInitializeDpc(void)
+@@ -3473,18 +4679,19 @@ static void bridge_KeInitializeDpc(void)
       * makes this memset write through NULL inside the bridge. The export
       * returns void, so refusing is doing nothing -- which is what the real
       * kernel does with an object it cannot write. */
@@ -5113,7 +5152,7 @@ index 2c61727..dfd666a 100644
      g_eax = 0;
  }
  
-@@ -3698,9 +4865,19 @@ static int kernel_timer_paced(void)
+@@ -3698,9 +4905,19 @@ static int kernel_timer_paced(void)
  {
      static int paced = -1;
  
@@ -5136,7 +5175,7 @@ index 2c61727..dfd666a 100644
      return paced;
  }
  
-@@ -3779,6 +4956,13 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
+@@ -3779,6 +4996,13 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
   * vblank or the 10 ms tick, and the title's vblank callback, which runs in
   * such a DPC, came up to 10 ms late -- the flip landed late with it. Now the
   * next pass comes within 1 ms while DPCs wait on the gate. */
@@ -5150,7 +5189,7 @@ index 2c61727..dfd666a 100644
  static void kernel_timer_loop_ns(void)
  {
      const uint64_t ms = 1000000u;
-@@ -3848,6 +5032,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3848,6 +5072,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -5158,7 +5197,7 @@ index 2c61727..dfd666a 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3857,11 +5042,15 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3857,11 +5082,15 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -5179,7 +5218,7 @@ index 2c61727..dfd666a 100644
          }
      }
  
-@@ -4183,6 +5372,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4183,6 +5412,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -5189,7 +5228,7 @@ index 2c61727..dfd666a 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -4665,6 +5857,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
+@@ -4665,6 +5897,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
   * lives in guest stack memory that a title can corrupt: records must climb
   * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
   * chain that breaks any of those is truncated instead of followed.
@@ -5200,7 +5239,7 @@ index 2c61727..dfd666a 100644
   */
  #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
  #define XBOX_EXCEPTION_UNWINDING  0x02u
-@@ -4678,6 +5874,7 @@ static void bridge_RtlUnwind(void)
+@@ -4678,6 +5914,7 @@ static void bridge_RtlUnwind(void)
      uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
      uint32_t prev_reg     = 0;
      uint32_t scratch      = 0;
@@ -5208,7 +5247,7 @@ index 2c61727..dfd666a 100644
      int      guard;
  
      /* An unwind with no record of its own still has to tell the handlers it
-@@ -4697,7 +5894,7 @@ static void bridge_RtlUnwind(void)
+@@ -4697,7 +5934,7 @@ static void bridge_RtlUnwind(void)
  
          if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
              break;
@@ -5217,7 +5256,7 @@ index 2c61727..dfd666a 100644
              break;                       /* not a stack frame: chain is broken */
          if (prev_reg && reg <= prev_reg)
              break;                       /* not climbing: cycle or corruption */
-@@ -4874,6 +6071,16 @@ static void bridge_NtReadFile(void)
+@@ -4874,6 +6111,16 @@ static void bridge_NtReadFile(void)
                      got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
          fflush(stderr);
      }
@@ -5234,7 +5273,7 @@ index 2c61727..dfd666a 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                              iostatus);
-@@ -5110,25 +6317,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5110,25 +6357,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5323,7 +5362,7 @@ index 2c61727..dfd666a 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -5471,6 +6737,77 @@ static void bridge_RtlRaiseException(void)
+@@ -5471,6 +6777,77 @@ static void bridge_RtlRaiseException(void)
      if (raise_count <= 10) {
          fprintf(stderr, "  [KERNEL] RtlRaiseException: record=0x%08X code=0x%08X (#%d)\n",
                  record_ptr, code, raise_count);
@@ -5401,7 +5440,7 @@ index 2c61727..dfd666a 100644
          fflush(stderr);
      }
  
-@@ -5488,6 +6825,19 @@ static void bridge_RtlRaiseException(void)
+@@ -5488,6 +6865,19 @@ static void bridge_RtlRaiseException(void)
          _clearfp();
      }
  
@@ -5421,7 +5460,7 @@ index 2c61727..dfd666a 100644
      g_eax = 0;
  }
  
-@@ -5671,16 +7021,33 @@ static HANDLE bridge_thread_host(uint32_t obj)
+@@ -5671,16 +7061,33 @@ static HANDLE bridge_thread_host(uint32_t obj)
      return h;
  }
  
@@ -5459,7 +5498,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* ── KeStallExecutionProcessor (ordinal 151, 1 arg) */
-@@ -6504,6 +7871,41 @@ static void bridge_RtlRip(void)
+@@ -6504,6 +7911,41 @@ static void bridge_RtlRip(void)
      g_eax = 0;
  }
  
@@ -5501,7 +5540,7 @@ index 2c61727..dfd666a 100644
  /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
   *
   * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
-@@ -6522,9 +7924,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6522,9 +7964,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5512,7 +5551,7 @@ index 2c61727..dfd666a 100644
  
      if (!dst_va || !src_va) {
          g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
-@@ -6532,13 +7933,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6532,13 +7973,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      }
      s_len   = BRIDGE_MEM16(src_va + 0);
      s_buf_va = BRIDGE_MEM32(src_va + 4);
@@ -5527,7 +5566,7 @@ index 2c61727..dfd666a 100644
      if (do_alloc) {
          d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
          if (!d_buf_va) {
-@@ -6548,8 +7948,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6548,8 +7988,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
          BRIDGE_MEM32(dst_va + 4) = d_buf_va;
      } else {
@@ -5538,7 +5577,7 @@ index 2c61727..dfd666a 100644
              return;
          }
          d_buf_va = BRIDGE_MEM32(dst_va + 4);
-@@ -6559,16 +7959,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6559,16 +7999,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          }
      }
  
@@ -5559,7 +5598,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
-@@ -6578,54 +7972,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+@@ -6578,54 +8012,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5633,7 +5672,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* ── NtDuplicateObject (ordinal 197, 3 args)
-@@ -6740,6 +8129,7 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6740,6 +8169,7 @@ static void bridge_RtlAppendStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5641,7 +5680,7 @@ index 2c61727..dfd666a 100644
      if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
-@@ -6747,6 +8137,16 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6747,6 +8177,16 @@ static void bridge_RtlAppendStringToString(void)
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
@@ -5658,7 +5697,7 @@ index 2c61727..dfd666a 100644
  /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
  static void bridge_RtlAppendUnicodeStringToString(void)
  {
-@@ -6761,10 +8161,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
+@@ -6761,10 +8201,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5671,7 +5710,7 @@ index 2c61727..dfd666a 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -6785,12 +8187,15 @@ static void bridge_RtlAppendUnicodeToString(void)
+@@ -6785,12 +8227,15 @@ static void bridge_RtlAppendUnicodeToString(void)
      if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
@@ -5688,7 +5727,7 @@ index 2c61727..dfd666a 100644
  
  /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
  static void bridge_RtlCompareString(void)
-@@ -6807,13 +8212,14 @@ static void bridge_RtlCompareString(void)
+@@ -6807,13 +8252,14 @@ static void bridge_RtlCompareString(void)
      l2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5705,7 +5744,7 @@ index 2c61727..dfd666a 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6836,13 +8242,14 @@ static void bridge_RtlCompareUnicodeString(void)
+@@ -6836,13 +8282,14 @@ static void bridge_RtlCompareUnicodeString(void)
      b2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5722,7 +5761,7 @@ index 2c61727..dfd666a 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6917,6 +8324,7 @@ static void bridge_RtlCopyUnicodeString(void)
+@@ -6917,6 +8364,7 @@ static void bridge_RtlCopyUnicodeString(void)
      if (copy && d_buf && s_buf)
          memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
@@ -5730,7 +5769,7 @@ index 2c61727..dfd666a 100644
      g_eax = 0;
  }
  
-@@ -7045,7 +8453,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7045,7 +8493,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5739,7 +5778,7 @@ index 2c61727..dfd666a 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7053,7 +8461,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7053,7 +8501,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towlower((wint_t)sp[i]);
@@ -5749,7 +5788,7 @@ index 2c61727..dfd666a 100644
      BRIDGE_MEM16(dst_va + 0) = s_len;
      g_eax = 0;   /* STATUS_SUCCESS */
  }
-@@ -7082,7 +8491,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7082,7 +8531,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5758,7 +5797,7 @@ index 2c61727..dfd666a 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7090,105 +8499,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7090,105 +8539,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towupper((wint_t)sp[i]);
@@ -5912,7 +5951,7 @@ index 2c61727..dfd666a 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -7230,28 +8609,21 @@ static void bridge_RtlZeroMemory(void)
+@@ -7230,28 +8649,21 @@ static void bridge_RtlZeroMemory(void)
  }
  
  /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
@@ -5950,7 +5989,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
-@@ -7259,97 +8631,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
+@@ -7259,97 +8671,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
  static void bridge_RtlMultiByteToUnicodeSize(void)
  {
      uint32_t bytes_va = STACK_ARG(0);
@@ -6064,7 +6103,7 @@ index 2c61727..dfd666a 100644
  static void bridge_RtlCharToInteger(void)
  {
      uint32_t str_va = STACK_ARG(0);
-@@ -7373,9 +8692,11 @@ static void bridge_RtlCharToInteger(void)
+@@ -7373,9 +8732,11 @@ static void bridge_RtlCharToInteger(void)
      else if (*p == '+') p++;
  
      if (base_ == 0) {
@@ -6079,7 +6118,7 @@ index 2c61727..dfd666a 100644
      }
  
      for (; *p; p++) {
-@@ -7429,15 +8750,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
+@@ -7429,15 +8790,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
      else if (i < nch && wp[i] == (uint16_t)'+') i++;
  
      if (base_ == 0) {
@@ -6098,7 +6137,7 @@ index 2c61727..dfd666a 100644
      }
  
      for (; i < nch; i++) {
-@@ -8539,6 +9855,8 @@ static void bridge_KePulseEvent(void)
+@@ -8539,6 +9895,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -6107,7 +6146,7 @@ index 2c61727..dfd666a 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +9925,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +9965,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -6122,7 +6161,7 @@ index 2c61727..dfd666a 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8622,9 +9948,11 @@ static void bridge_KeResumeThread(void)
+@@ -8622,9 +9988,11 @@ static void bridge_KeResumeThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -6137,7 +6176,7 @@ index 2c61727..dfd666a 100644
          g_eax = 0;
  }
  
-@@ -8635,9 +9963,11 @@ static void bridge_KeSuspendThread(void)
+@@ -8635,9 +10003,11 @@ static void bridge_KeSuspendThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -6152,7 +6191,7 @@ index 2c61727..dfd666a 100644
          g_eax = 0;
  }
  
-@@ -8839,6 +10169,17 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +10209,17 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -6170,7 +6209,7 @@ index 2c61727..dfd666a 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8856,11 +10197,11 @@ static void bridge_KeSetPriorityProcess(void)
+@@ -8856,11 +10237,11 @@ static void bridge_KeSetPriorityProcess(void)
  }
  
  /* --- KeSetPriorityThread (ordinal 148, 2 args = 8 bytes) --- */
@@ -6185,7 +6224,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* --- KeTestAlertThread (ordinal 155, 1 arg = 4 bytes) --- */
-@@ -9334,6 +10675,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9334,6 +10715,7 @@ static void bridge_PsCreateSystemThread(void)
      /* Fake handle until the worker path can write a real one. */
      if (xbox_handle_ptr)
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
@@ -6193,7 +6232,7 @@ index 2c61727..dfd666a 100644
  
      if (start_routine) {
          recomp_func_t fn = recomp_lookup(start_routine);
-@@ -9366,7 +10708,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9366,7 +10748,7 @@ static void bridge_PsCreateSystemThread(void)
                      bridge_no_thread_stack("PsCreateSystemThread", start_routine);
                  } else {
                      bridge_spawn_guest_thread(fn, start_context1, start_context2,
@@ -6202,7 +6241,7 @@ index 2c61727..dfd666a 100644
                  }
              }
          } else {
-@@ -9543,8 +10885,8 @@ static void bridge_RtlRaiseStatus(void)
+@@ -9543,8 +10925,8 @@ static void bridge_RtlRaiseStatus(void)
   * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
   * "count" was the format pointer, and the vararg list started one slot early.
   * This walks the format itself and formats each conversion with the host CRT,
@@ -6213,7 +6252,7 @@ index 2c61727..dfd666a 100644
   */
  
  /* Guest cursor over the variadic argument slots. */
-@@ -9557,23 +10899,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
+@@ -9557,23 +10939,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
  
  static uint64_t bridge_va_next64(uint32_t *pos)
  {
@@ -6244,7 +6283,7 @@ index 2c61727..dfd666a 100644
  
      while (fmt[i] && used + 1 < cap) {
          if (fmt[i] != '%') {
-@@ -9590,14 +10929,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9590,14 +10969,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
          {
              char flags[8];
              int  nflags = 0;
@@ -6260,7 +6299,7 @@ index 2c61727..dfd666a 100644
  
              while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
                  flags[nflags++] = fmt[i++];
-@@ -9665,11 +11002,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9665,11 +11042,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      long long v = (long long)bridge_va_next64(&pos);
                      *cp++ = 'd'; *cp = 0;
@@ -6274,7 +6313,7 @@ index 2c61727..dfd666a 100644
                  }
                  break;
              }
-@@ -9677,11 +11014,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9677,11 +11054,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = 'u'; *cp = 0;
@@ -6288,7 +6327,7 @@ index 2c61727..dfd666a 100644
                  }
                  break;
              }
-@@ -9689,18 +11026,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9689,18 +11066,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = spec; *cp = 0;
@@ -6310,7 +6349,7 @@ index 2c61727..dfd666a 100644
                  break;
              }
              case 's': {
-@@ -9708,107 +11045,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9708,107 +11085,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
                                       : "(null)";
                  *cp++ = 's'; *cp = 0;
@@ -6470,7 +6509,7 @@ index 2c61727..dfd666a 100644
  }
  
  /* ═══════════════════════════════════════════════════════════════════════════
-@@ -10915,13 +12243,55 @@ void guest_cpu_part(void)
+@@ -10915,13 +12283,55 @@ void guest_cpu_part(void)
   * APC, an unwind handler) makes its own kernel calls through here too: they
   * find the CPU as the bridge's callback entry left it and restore that, so
   * the routine returns into the bridge holding what it held. */
@@ -6529,7 +6568,7 @@ index 2c61727..dfd666a 100644
      if (held)
          xbox_GuestCpuAcquire();
  }
-@@ -10969,6 +12339,8 @@ static void kernel_thunk_dispatch_body(void)
+@@ -10969,6 +12379,8 @@ static void kernel_thunk_dispatch_body(void)
          DWORD now = GetTickCount();
          if (last_summary_tick == 0) last_summary_tick = now;
          if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200) {
@@ -6538,7 +6577,7 @@ index 2c61727..dfd666a 100644
              fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                      g_kernel_call_count, ordinal, slot, g_esp);
              /* And which ones, ranked. "Latest" names whatever the sample
-@@ -11175,6 +12547,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12587,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -6690,7 +6729,7 @@ index 2c61727..dfd666a 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12705,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12745,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -6699,7 +6738,7 @@ index 2c61727..dfd666a 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12840,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +12880,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -26144,7 +26183,7 @@ index 0000000..272bdfe
 +#endif
 diff --git a/src/kernel/vk/vk_dyn.h b/src/kernel/vk/vk_dyn.h
 new file mode 100644
-index 0000000..7b03807
+index 0000000..f60266e
 --- /dev/null
 +++ b/src/kernel/vk/vk_dyn.h
 @@ -0,0 +1,356 @@

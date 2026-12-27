@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Even frame pacing on displays that aren't a multiple of 30 Hz: each frame
+  now stays on screen for the same number of refreshes (5 at 155 Hz, 5 at
+  144 Hz) instead of alternating, which read as judder. The game then runs
+  up to 5% faster or slower (31 fps at 155 Hz). Movies keep their usual
+  timing. `KSN_EVEN_FRAMES=0` turns it off.
+
 ## 0.1.0-alpha (2026-12-24)
 
 The first test release. The menus and missions play, with music, speech and
