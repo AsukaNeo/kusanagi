@@ -12,12 +12,14 @@
   evenly (16.7 ms apart, at 60 Hz) instead of 23 to 43 ms apart. 30 fps is
   under the display's variable-refresh range, so each frame is shown twice.
   Off with frame generation on; `RECOMP_VRR=0` turns it off.
-- Experimental: `KSN_60FPS=1` asks the game for 60 frames a second, with the
-  world kept at its normal speed. Most PCs can't hold it in missions yet.
+- Experimental 60 fps: a "60 fps (experimental)" switch in Settings >
+  Display asks the game for 60 frames a second, with the world kept at its
+  normal speed. It takes effect the next time the game starts, and missions
+  don't hold a steady 60 yet. `KSN_60FPS=1` or `0` overrides the switch.
 - Fewer hitches in missions: the game no longer waits on the GPU thread
   after every batch of commands, and the shadow pass and one glow effect
   are drawn on the GPU instead of the CPU. Late frames went from up to 44 to
-  about 5 in 600, and with `KSN_60FPS=1` missions now reach 50-56 fps.
+  about 5 in 600, and at 60 fps missions now reach 50-56.
 
 ## 0.1.0-alpha (2026-12-24)
 

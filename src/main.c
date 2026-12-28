@@ -28,6 +28,7 @@
 #include <xbox/xboxrecomp.h>
 #include "game_check.h"
 #include "game_import.h"
+#include <../src/video/fb_game.h>   /* [s60] the 60 fps row in the F10 menu */
 
 /*
  * If xboxrecomp.h is not an umbrella header in your setup, include
@@ -128,6 +129,10 @@ static int ksn_find_game_dir(void)
 /* The switches a playable run needs, which play.sh used to supply. Set
  * here so the exe works when started any other way; a variable already in
  * the environment wins, so play.sh, run.sh and RECOMP_X=0 still decide. */
+/* [s60] What ksn_default_env set for even frames: 1 the ratio, 2 the sync
+ * too, so 60 fps can take back only what it set. */
+static int s_even_set;
+
 static void ksn_default_env(void)
 {
     static const char *const defaults[][2] = {
@@ -280,16 +285,12 @@ static void ksn_default_env(void)
         if (!getenv("RECOMP_VBLANK_HZ") && !getenv("RECOMP_VBLANK_SYNC_RATIO")
             && !(getenv("KSN_EVEN_FRAMES") && !strcmp(getenv("KSN_EVEN_FRAMES"), "0"))) {
             _putenv_s("RECOMP_VBLANK_SYNC_RATIO", "even30");
-            if (!getenv("RECOMP_VBLANK_SYNC"))
+            s_even_set = 1;                                 /* [s60] */
+            if (!getenv("RECOMP_VBLANK_SYNC")) {
                 _putenv_s("RECOMP_VBLANK_SYNC", "1");
+                s_even_set = 2;
+            }
             fprintf(stderr, "[BOOT] even frames: on\n");
-        }
-        /* [sx1] KSN_60FPS=1: the experimental 60 frames a second (recomp_manual.c). */
-        if (getenv("KSN_60FPS") && getenv("KSN_60FPS")[0] == '1' && !getenv("RECOMP_SWAP_INTERVAL_MAX")) {
-            _putenv_s("RECOMP_SWAP_INTERVAL_MAX", "1");
-            fprintf(stderr, "[BOOT] 60 fps (experimental)%s\n",
-                    getenv("KSN_60FPS_STEP") && getenv("KSN_60FPS_STEP")[0] == '0'
-                        ? ", world steps as at 30" : "");
         }
     }
 }
@@ -511,6 +512,45 @@ static void ksn_portable_saves(const char *old_dir)
 
 extern void xbox_LauncherRun(const char *version);
 extern int xbox_FramebufferWindowGpu(void);
+
+/* [s60] The experimental 60 frames a second ([sx1], recomp_manual.c): a row in
+ * Display > Frame rate, saved as [display] fps60=0/1; KSN_60FPS=1/0 wins. Read
+ * once, after the launcher (whose settings page can change it): the toolkit
+ * reads RECOMP_SWAP_INTERVAL_MAX and recomp_manual.c KSN_60FPS at the first
+ * swap. Changed in game, it holds from the next start. */
+static int s_fps60;
+static int  ksn_fps60_get(void)  { return s_fps60; }
+static void ksn_fps60_set(int v) { s_fps60 = v; }
+static const char *const s_fps60_names[]  = { "Off", "On" };
+static const char *const s_fps60_values[] = { "0", "1" };
+static const FbGameChoice s_fps60_choice = {
+    "60 fps (experimental)", "Frame rate",
+    "Asks the game for 60 frames a second instead of 30, at the same game speed. "
+    "Some scenes still fall below 60. Takes effect the next time the game starts.",
+    "display", "fps60", "KSN_60FPS", 2, s_fps60_names, s_fps60_values, 0,
+    ksn_fps60_get, ksn_fps60_set, FB_PAGE_DISPLAY
+};
+
+static void ksn_fps60_apply(void)
+{
+    if (!s_fps60)
+        return;
+    _putenv_s("KSN_60FPS", "1");
+    /* Even frames pace the guest vblank for 30 (2 in 5 refreshes at 155 Hz),
+     * which a game presenting every vblank can't follow: its frames then come
+     * 32 ms apart. Take back the default; the 60 Hz clock (or VRR) stays. */
+    if (s_even_set) {
+        _putenv_s("RECOMP_VBLANK_SYNC_RATIO", "");
+        if (s_even_set == 2)
+            _putenv_s("RECOMP_VBLANK_SYNC", "");
+        fprintf(stderr, "[BOOT] even frames: off for 60 fps\n");
+    }
+    if (!getenv("RECOMP_SWAP_INTERVAL_MAX"))
+        _putenv_s("RECOMP_SWAP_INTERVAL_MAX", "1");
+    fprintf(stderr, "[BOOT] 60 fps (experimental)%s\n",
+            getenv("KSN_60FPS_STEP") && getenv("KSN_60FPS_STEP")[0] == '0'
+                ? ", world steps as at 30" : "");
+}
 
 static void ksn_launcher(void)
 {
@@ -927,8 +967,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         /* [game] skip_intros has to be known before the first logo. */
         extern void xbox_FramebufferSettingsLoad(void);
         xbox_FramebufferSettingsLoad();
+        xbox_FbAddChoice(&s_fps60_choice);                  /* [s60] */
     }
     ksn_launcher();
+    ksn_fps60_apply();                                      /* [s60] */
 
     /* Step 2: Initialize Xbox memory layout */
     printf("Initializing Xbox memory layout...\n");

@@ -29500,13 +29500,14 @@ index 0000000..273dcb8
 +#endif
 diff --git a/src/video/fb_game.h b/src/video/fb_game.h
 new file mode 100644
-index 0000000..f526b4b
+index 0000000..8ca0b7f
 --- /dev/null
 +++ b/src/video/fb_game.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +/* fb_game.h - a title's own rows in the shared settings menu (fb_present.c).
 + *
-+ * A choice is a row of named values in the Controls category, saved to the
++ * A choice is a row of named values in the Controls category (or Display,
++ * with page = FB_PAGE_DISPLAY), saved to the
 + * ini beside the toolkit's own settings; a controls card is a row there that
 + * opens a drawn pad saying what each control does (fb_ui.c, ui_pad_card).
 + * IronWing's control scheme (Original / Modern) and its card are the first. */
@@ -29529,7 +29530,12 @@ index 0000000..f526b4b
 +    int def;                    /* with nothing in the ini */
 +    int (*get)(void);
 +    void (*set)(int value);
++    int page;                   /* [gp1] FB_PAGE_CONTROLS (0) or FB_PAGE_DISPLAY: the category */
 +} FbGameChoice;
++
++/* [gp1] FB_PAGE_DISPLAY puts a choice in Display's "Frame rate" group, after
++ * the toolkit's own rows there (Kusanagi's 60 fps switch is the first). */
++enum { FB_PAGE_CONTROLS = 0, FB_PAGE_DISPLAY = 1 };
 +
 +/* Add a choice (up to four; the struct is kept, not copied). Reads its value
 + * from the environment or the ini and calls set() before returning. */
@@ -29553,7 +29559,7 @@ index 0000000..f526b4b
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..cb397c1 100644
+index cee70c0..ac04fcd 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -30483,7 +30489,7 @@ index cee70c0..cb397c1 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,199 +955,4026 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,198 +955,4030 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -30809,7 +30815,9 @@ index cee70c0..cb397c1 100644
 +    case OV_RUMBLE: case OV_DEADZONE: case OV_SQUARE: case OV_PSPADS:
 +        return PG_CONTROLS;
 +    default:
-+        if ((i >= OV_GAME0 && i <= OV_GAMELAST) || i == OV_CARD)
++        if (i >= OV_GAME0 && i <= OV_GAMELAST)          /* [gp1] */
++            return s_game[i - OV_GAME0]->page == FB_PAGE_DISPLAY ? PG_DISPLAY : PG_CONTROLS;
++        if (i == OV_CARD)
 +            return PG_CONTROLS;
 +        return PG_SYSTEM;
      }
@@ -30834,18 +30842,20 @@ index cee70c0..cb397c1 100644
 +                                 OV_RUMBLE, OV_DEADZONE, OV_SQUARE, OV_PSPADS,
 +                                 OV_VOLUME, OV_SKIPINTRO };
 +    int k;
-+    if (i >= OV_GAME0 && i <= OV_GAMELAST)      /* the title's first, at the top */
++    if (i >= OV_GAME0 && i <= OV_GAMELAST) {    /* the title's first, at the top */
++        if (s_game[i - OV_GAME0]->page == FB_PAGE_DISPLAY)   /* [gp1] after FPS counter */
++            return 2 * 5 + 1;
 +        return -10 + (i - OV_GAME0);
++    }
 +    if (i == OV_CARD)
 +        return -5;
 +    for (k = 0; k < (int)(sizeof order / sizeof order[0]); k++)
 +        if (order[k] == i)
-+            return k;
++            return 2 * k;                       /* [gp1] room between rows */
 +    return 100 + i;
 +}
  
 -    if (!getenv("RECOMP_FB_WINDOW"))
--        return;
 +static int ov_page_rows(int page, int *rows)
 +{
 +    int all[OV_MAX_ROWS], n, i, m = 0, keep = s_ov.page;
@@ -34678,11 +34688,10 @@ index cee70c0..cb397c1 100644
 +    HANDLE th;
 +
 +    if (!getenv("RECOMP_FB_WINDOW") || s_fb_closed)
-+        return;
+         return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-     th = CreateThread(NULL, 0, fb_thread, NULL, 0, NULL);
-@@ -656,4 +4984,47 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4989,47 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
