@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0-beta (2026-12-28)
 
 - **New menus.** The title card is a list on a slanted panel with the logo on
   the right: Play, Settings, More Ports and Exit to Windows. The settings tabs

@@ -24,7 +24,7 @@
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
-Version 0.1.0-alpha.
+Version 0.9.0-beta.
 
 ## About
 
@@ -35,8 +35,8 @@ resolutions. Nothing from the game is included here.
 
 ## What you get
 
-The menus and missions play, with music, speech and sound effects, at 25 to
-30 fps.
+The menus and missions play, with music, speech and sound effects, at 30
+fps, with an experimental 60 fps switch in Settings > Display.
 
 ### Enhancements
 
@@ -48,7 +48,7 @@ The menus and missions play, with music, speech and sound effects, at 25 to
 
 ### In progress and known issues
 
-- This is an alpha. It hasn't been played through, so freezes or crashes can
+- This is a beta. It hasn't been played through, so freezes or crashes can
   still happen now and then, and later missions are untested.
 - It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other
   graphics cards are very welcome.
