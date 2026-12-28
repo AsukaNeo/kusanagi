@@ -346,9 +346,9 @@ static void ksn_mods(void)
 }
 
 /* The launcher: a title card with Play, Settings and Exit to Windows before
- * the game starts (xboxrecomp fb_present.c). On in a release build, off in a
- * developer build so scripted runs start straight away; RECOMP_LAUNCHER=1 or
- * 0 says otherwise. The renderer picked there replaces the ini's, unless you
+ * the game starts (xboxrecomp fb_present.c). Every start opens it, in
+ * a developer build too, except a scripted run (watchdog or live pad set);
+ * RECOMP_LAUNCHER=1 or 0 says otherwise. The renderer picked there replaces the ini's, unless you
  * set RECOMP_PB_BACKEND yourself. */
 #ifndef KSN_VERSION
 #define KSN_VERSION "dev"
@@ -524,7 +524,7 @@ static void ksn_fps60_set(int v) { s_fps60 = v; }
 static const char *const s_fps60_names[]  = { "Off", "On" };
 static const char *const s_fps60_values[] = { "0", "1" };
 static const FbGameChoice s_fps60_choice = {
-    "60 fps (experimental)", "Frame rate",
+    "60 fps (experimental)", "Smoothness",
     "Asks the game for 60 frames a second instead of 30, at the same game speed. "
     "Some scenes still fall below 60. Takes effect the next time the game starts.",
     "display", "fps60", "KSN_60FPS", 2, s_fps60_names, s_fps60_values, 0,
@@ -555,11 +555,7 @@ static void ksn_fps60_apply(void)
 static void ksn_launcher(void)
 {
     const char *v = getenv("RECOMP_LAUNCHER");
-#ifdef KSN_RELEASE
-    int on = !(v && !strcmp(v, "0"));
-#else
-    int on = v && strcmp(v, "0") != 0;
-#endif
+    int on = v ? strcmp(v, "0") != 0 : !getenv("RECOMP_WATCHDOG_SECS") && !getenv("RECOMP_PAD_LIVE");
     if (!on)
         return;
     xbox_LauncherRun(KSN_VERSION);

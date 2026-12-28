@@ -39,7 +39,7 @@ SETTINGS AND SAVES
   - F10 or Back+Start: settings (render resolution, renderer, filtering),
     with Exit to Windows. F11 or Alt+Enter: windowed / full screen.
     F12: screenshot.
-  - kusanagi.ini, written next to the exe when you save settings, holds them.
+  - kusanagi.ini, written next to the exe when you close the settings, holds them.
     Deleting it goes back to the defaults.
   - Saves are kept in the "saves" folder here; copy it to keep them when you
     update.
