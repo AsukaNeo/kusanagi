@@ -52,3 +52,5 @@ LEGAL
   Parts of the xboxrecomp toolkit compiled into it are LGPL-2.1 (from xemu);
   their source is xboxrecomp v0.19.0 (https://github.com/sp00nznet/xboxrecomp)
   with patches/xboxrecomp-local.patch from Kusanagi's source repository.
+  msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are Microsoft's Visual
+  C++ runtime, included unmodified.
