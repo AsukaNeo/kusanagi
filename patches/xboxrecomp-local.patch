@@ -29784,7 +29784,7 @@ index 0000000..8ca0b7f
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..a940f9b 100644
+index cee70c0..ae38596 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -34809,7 +34809,7 @@ index cee70c0..a940f9b 100644
 +            new_frame = game ? game != last_game : s_flips != last_flips;
 +            if (new_frame)
 +                last_game = game;
-+        }
+         }
 +        /* [rp1] Variable refresh in fullscreen. A 30 fps game is under the
 +        * display's VRR floor (about 48 Hz): presented with vsync at 30 a
 +        * second, G-Sync engaged only now and then and frames reached the
@@ -34934,7 +34934,7 @@ index cee70c0..a940f9b 100644
 +            }
 +            if (!ov_visible())
 +                s_ov.dirty = 0;     /* the redraw that took it away is done */
-         }
++        }
 +        if (!use_d3d || !(s_cfg.vsync || (fg_on && s_fg_shown)) || !(have && fresh))
 +            Sleep(use_d3d ? 1 : 4);
          {
@@ -35063,10 +35063,17 @@ index cee70c0..a940f9b 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5179,47 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5179,54 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
++/* The release's version for the About page, for a start without the title
++ * card (RECOMP_LAUNCHER=0, or a copy the game relaunched). */
++void xbox_LauncherVersion(const char *version)
++{
++    snprintf(s_about_version, sizeof s_about_version, "%s", version ? version : "");
++}
++
 +/* The launcher: open the window on a title card -- the project's wordmark
 + * (RECOMP_TITLE_CARD), Play, Settings and Exit to Windows, the version and
 + * the author's mark (RECOMP_TITLE_MARK) -- and return once Play is chosen.
@@ -35081,7 +35088,7 @@ index cee70c0..a940f9b 100644
 +        return;
 +    snprintf(s_launcher_version, sizeof s_launcher_version, "%s  \xB7  %s",
 +             fb_about_name(s_cfg.title), version ? version : "");
-+    snprintf(s_about_version, sizeof s_about_version, "%s", version ? version : "");
++    xbox_LauncherVersion(version);
 +    s_launcher_play = CreateEventA(NULL, TRUE, FALSE, NULL);
 +    if (!s_launcher_play)
 +        return;
@@ -35112,14 +35119,15 @@ index cee70c0..a940f9b 100644
 +
  #endif /* _WIN32: POSIX hosts get the SDL2 window in fb_present_sdl.c */
 diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
-index b9b8c3e..97c9da0 100644
+index b9b8c3e..d4aed16 100644
 --- a/src/video/fb_present_sdl.c
 +++ b/src/video/fb_present_sdl.c
-@@ -101,6 +101,11 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+@@ -101,6 +101,12 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
  /* The window is opened by xbox_HostWindowMain, on the main thread. */
  void xbox_FramebufferWindowStart(void) {}
  
 +/* ponytail: no launcher in the SDL window yet; the title starts at once. */
++void xbox_LauncherVersion(const char *version) { (void)version; }
 +void xbox_LauncherRun(const char *version) { (void)version; }
 +int  xbox_FramebufferWindowGpu(void) { return 0; }
 +uint32_t xbox_FramebufferWindowLastFrameMs(void) { return 0; }
@@ -59576,16 +59584,19 @@ index 0000000..b0ca794
 +Textures/SearchTex.h (64x16 R8) as AreaTex.h and SearchTex.h, LICENSE.txt.
 +../post_hlsl.inc is made from SMAA.hlsl by ../make_post_inc.py.
 diff --git a/src/video/video_player.h b/src/video/video_player.h
-index a5b912c..303da19 100644
+index a5b912c..fe3495b 100644
 --- a/src/video/video_player.h
 +++ b/src/video/video_player.h
-@@ -59,6 +59,11 @@ int  video_dump_frame_bmp(const char *path);
+@@ -59,6 +59,14 @@ int  video_dump_frame_bmp(const char *path);
  /* Show the guest framebuffer in its own window (RECOMP_FB_WINDOW). Whatever
   * the title renders into guest RAM appears there; nothing else scans it out. */
  void xbox_FramebufferWindowStart(void);
 +/* Open the window on a launcher (title card, Play / Settings / Exit to
 + * Windows) and return when Play is chosen. Exit ends the process. */
 +void xbox_LauncherRun(const char *version);
++/* The version for the About page. xbox_LauncherRun sets it too; call this for
++ * a start that skips the title card. */
++void xbox_LauncherVersion(const char *version);
 +/* The renderer the settings (and the launcher) chose: 1 for the GPU back end. */
 +int  xbox_FramebufferWindowGpu(void);
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
