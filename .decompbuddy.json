@@ -1,5 +1,5 @@
 {
   "title": "Murakumo: Renegade Mech Pursuit (Kusanagi)",
-  "description": "Kusanagi is Murakumo: Renegade Mech Pursuit for the original Xbox, recompiled to run natively on Windows: no emulator. The menus and missions play with music, speech and sound at 30 fps on Vulkan (Direct3D 11 optional), with upscaling and an experimental 60 fps switch. Beta: not played through yet, so freezes or crashes can still happen.",
+  "description": "Kusanagi is Murakumo: Renegade Mech Pursuit for the original Xbox, recompiled to run natively on Windows: no emulator. The menus and missions play with music, speech and sound at 30 fps on Vulkan (Direct3D 11 optional), with upscaling and an experimental 60 fps switch. Not played through to the end yet, so freezes or crashes can still happen.",
   "install_notes": "Needs your own Murakumo for the original Xbox, the North American release (title 55530016, default.xbe SHA-1 3ed48540d9947bdec73859d60fecdd04ca275d68), as a disc image (.iso) or its files. Unzip the release anywhere outside Program Files, start kusanagi.exe and choose your disc image or game folder when it asks. A disc image is unpacked next to the exe, so leave about 2 GB free. Needs 64-bit Windows 10 or 11 and a graphics card with Vulkan 1.3 (Direct3D 11 as a fallback)."
 }

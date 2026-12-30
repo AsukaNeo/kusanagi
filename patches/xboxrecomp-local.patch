@@ -29528,7 +29528,7 @@ index 3fafbe7..a81050f 100644
  endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..02492bd
+index 0000000..f32f44b
 --- /dev/null
 +++ b/src/video/fb_about.c
 @@ -0,0 +1,206 @@
@@ -29578,7 +29578,7 @@ index 0000000..02492bd
 +    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2 (beta)", "swordstoagunfight2" },
 +    { "GunfightChampionship", "Gunfight Championship", "Unreal Championship",         "gunfight-championship" },
 +    { "OpenMountains3",  "Open Mountains 3", "SSX 3",                           "open-mountains-3" },
-+    { "Kusanagi",       "Kusanagi",        "Murakumo (beta)",                  "kusanagi" },
++    { "Kusanagi",       "Kusanagi",        "Murakumo",                         "kusanagi" },
 +};
 +#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +

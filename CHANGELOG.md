@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0 (2026-12-30)
+
+The first full release. The same game as 0.9.1-beta of the same day, out of beta.
+
 ## 0.9.1-beta (2026-12-30)
 
 - **Update check.** The title card shows an Update button when a newer release is

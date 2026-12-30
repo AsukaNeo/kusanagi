@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AsukaNeo/kusanagi/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/kusanagi?include_prereleases&label=download&color=37c8dc"></a>
+  <a href="https://github.com/AsukaNeo/kusanagi/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/kusanagi?label=download&color=37c8dc"></a>
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-blue">
   <img alt="Original: Xbox" src="https://img.shields.io/badge/original-Xbox-107C10">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
@@ -30,8 +30,8 @@
 </p>
 
 > [!NOTE]
-> This is a beta. The game hasn't been played through yet, so freezes or crashes
-> can still happen, and later missions are untested. If you hit something, please
+> The game hasn't been played through to the end yet, so a freeze or crash can
+> still happen, and the later missions are untested. If you hit something, please
 > [open an issue](https://github.com/AsukaNeo/kusanagi/issues).
 
 ## About

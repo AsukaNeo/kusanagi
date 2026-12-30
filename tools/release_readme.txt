@@ -2,7 +2,7 @@ KUSANAGI {version}
 A recompilation of Murakumo: Renegade Mech Pursuit for the original Xbox,
 running natively on Windows.
 
-This is a BETA. The menus and missions play with sound at 30 frames a
+The menus and missions play with sound at 30 frames a
 second (60 fps is an experimental switch in Settings > Display), but it
 has not been played through: THE GAME CAN STILL FREEZE OR CLOSE, and later
 missions are untested. Save often. If it happens, report it with
