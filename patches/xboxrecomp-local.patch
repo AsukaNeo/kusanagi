@@ -22773,10 +22773,10 @@ index 0000000..96cff86
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..54f2fb7
+index 0000000..b7f4c12
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2862 @@
+@@ -0,0 +1,2914 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -23980,6 +23980,54 @@ index 0000000..54f2fb7
 +
 +/* Occlusion queries span render passes/* Occlusion queries span render passes: one slot per pass the query covers. */
 +static ID3D11Query *s_zpass;
++
++/* [ig1] Intel's Vulkan driver at times drops whole 8x4 pixel tiles of a pass
++ * drawn at equal depth, a different few each frame: light blocks where a
++ * darkening pass is missing. An occlusion query round each such draw, read by
++ * nobody, prevents it. Found by jeremybris/SplinterCell-ChaosTheory-Recompiled
++ * (ef488934, MIT) on an Arc B390; not confirmed here, for want of such a card.
++ * Only on Intel; RECOMP_VK_EQUAL_GUARD=1 or 0 forces it on or off. The pool is
++ * used a quarter at a time, and a quarter is reset once the GPU is done with
++ * it; when it is not, the draws go unguarded instead of waiting. */
++enum { GUARD_SLOTS = 16384, GUARD_PART = GUARD_SLOTS / 4 };
++static VkQueryPool s_guard_pool = VK_NULL_HANDLE;
++static uint32_t s_guard_next;
++static uint64_t s_guard_serial[4];
++
++static bool guard_wanted()
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = std::getenv("RECOMP_VK_EQUAL_GUARD");
++        on = e && *e ? *e != '0' : G.properties.vendorID == 0x8086;
++        if (on) {
++            VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++            info.queryType = VK_QUERY_TYPE_OCCLUSION; info.queryCount = GUARD_SLOTS;
++            on = vkCreateQueryPool(G.device, &info, nullptr, &s_guard_pool) == VK_SUCCESS;
++            if (on) VKD_LOG("equal-depth draws are guarded by a query\n");
++        }
++    }
++    return on != 0;
++}
++
++/* The slot begun, or UINT32_MAX for a draw that needs none. */
++static uint32_t guard_begin()
++{
++    if (!S.depth || !S.dsv || !S.depth->desc.DepthEnable || S.depth->desc.DepthFunc != D3D11_COMPARISON_EQUAL
++        || (s_zpass && s_zpass->impl->active) || !guard_wanted())
++        return UINT32_MAX;
++    uint32_t part = s_guard_next / GUARD_PART;
++    if (s_guard_next % GUARD_PART == 0) {
++        if (s_guard_serial[part] && poll_completed() < s_guard_serial[part]) return UINT32_MAX;
++        vkResetQueryPool(G.device, s_guard_pool, part * GUARD_PART, GUARD_PART);
++    }
++    uint32_t slot = s_guard_next;
++    s_guard_next = (s_guard_next + 1) % GUARD_SLOTS;
++    s_guard_serial[part] = recording();
++    vkCmdBeginQuery(G.cmd, s_guard_pool, slot, 0);
++    return slot;
++}
++static void guard_end(uint32_t slot) { if (slot != UINT32_MAX) vkCmdEndQuery(G.cmd, s_guard_pool, slot); }
 +
 +static void zpass_slot_begin()
 +{
@@ -25406,7 +25454,9 @@ index 0000000..54f2fb7
 +void ID3D11DeviceContext::Draw(UINT count, UINT first)
 +{
 +    if (!draw_ready()) return;
++    uint32_t guard = guard_begin();             /* [ig1] */
 +    vkCmdDraw(G.cmd, count, 1, first, 0);
++    guard_end(guard);
 +}
 +
 +void ID3D11DeviceContext::DrawIndexed(UINT count, UINT first, INT base)
@@ -25417,7 +25467,9 @@ index 0000000..54f2fb7
 +        s_sent.index = S.index->impl->buffer; s_sent.index_offset = S.index_offset;
 +    }
 +    S.index->impl->last_use = recording();
++    uint32_t guard = guard_begin();             /* [ig1] */
 +    vkCmdDrawIndexed(G.cmd, count, 1, first, base, 0);
++    guard_end(guard);
 +}
 +
 +void ID3D11DeviceContext::Dispatch(UINT x, UINT y, UINT z)
@@ -29444,26 +29496,27 @@ index 18291d7..f447290 100644
   * and whether it has been configured. */
  uint8_t usb_gamepad_address(int pad);
 diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
-index 3fafbe7..fdcb08d 100644
+index 3fafbe7..a81050f 100644
 --- a/src/video/CMakeLists.txt
 +++ b/src/video/CMakeLists.txt
-@@ -3,6 +3,9 @@ add_library(xbox_video STATIC
+@@ -3,6 +3,10 @@ add_library(xbox_video STATIC
      video_player.c
      video_pump.c
      fb_present.c
 +    fb_about.c
++    update_check.c
 +    fb_ui.c
 +    pvideo_overlay.c
  )
  target_include_directories(xbox_video PUBLIC
      ${CMAKE_CURRENT_SOURCE_DIR}
-@@ -11,6 +14,15 @@ target_include_directories(xbox_video PUBLIC
+@@ -11,6 +15,15 @@ target_include_directories(xbox_video PUBLIC
  # xbox_input: the windows record keys in its key table (keyboard.c).
  # xbox_nv2a: the window scans out the PVIDEO overlay (nv2a_mmio_hook.c).
  target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)
 +# fb_ui.c: the menus' drawn controls, anti-aliased with GDI+.
 +if(WIN32)
-+    target_link_libraries(xbox_video PUBLIC gdiplus)
++    target_link_libraries(xbox_video PUBLIC gdiplus winhttp bcrypt)
 +endif()
 +# The renderer setting offers Vulkan where src/kernel built its back end.
 +get_property(_xr_vulkan GLOBAL PROPERTY XBOXRECOMP_VULKAN_OK)
@@ -29475,10 +29528,10 @@ index 3fafbe7..fdcb08d 100644
  endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..ef3e4f1
+index 0000000..02492bd
 --- /dev/null
 +++ b/src/video/fb_about.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,206 @@
 +/* fb_about.c - the settings menu's About tab (fb_present.c).
 + *
 + * The tab lists the other ports by the same author and where to report a
@@ -29520,11 +29573,12 @@ index 0000000..ef3e4f1
 +    { "FamousBiker2",   "Famous Biker 2",  "Dave Mirra Freestyle BMX 2",       "famous-biker-2" },
 +    { "BMXAfterDark",   "BMX After Dark",  "BMX XXX",                          "bmx-after-dark" },
 +    { "AgesGTOffline",  "AgesGT Offline",  "Sega GT Online",                   "agesgt-offline" },
-+    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (alpha)",          "titanium-legion" },
-+    { "IronWing",       "IronWing",        "GunValkyrie (beta)",               "ironwing" },
++    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (beta)",           "titanium-legion" },
++    { "IronWing",       "IronWing",        "GunValkyrie",                      "ironwing" },
 +    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2 (beta)", "swordstoagunfight2" },
 +    { "GunfightChampionship", "Gunfight Championship", "Unreal Championship",         "gunfight-championship" },
-+    { "Kusanagi",       "Kusanagi",        "Murakumo (in progress)",           "kusanagi" },
++    { "OpenMountains3",  "Open Mountains 3", "SSX 3",                           "open-mountains-3" },
++    { "Kusanagi",       "Kusanagi",        "Murakumo (beta)",                  "kusanagi" },
 +};
 +#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +
@@ -29567,6 +29621,12 @@ index 0000000..ef3e4f1
 +{
 +    const struct port *me = self();
 +    return me ? me->name : fallback;
++}
++
++const char *fb_about_repo(void)
++{
++    const struct port *me = self();
++    return me ? me->repo : NULL;
 +}
 +
 +const char *fb_about_group(int k)
@@ -29680,10 +29740,10 @@ index 0000000..ef3e4f1
 +}
 diff --git a/src/video/fb_about.h b/src/video/fb_about.h
 new file mode 100644
-index 0000000..527170c
+index 0000000..ec52d5b
 --- /dev/null
 +++ b/src/video/fb_about.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +/* fb_about.h - the settings menu's About tab: this game's version and
 + * project page, the other ports by the same author, and the support link.
 + * Nothing here runs unless the player opens the tab and picks a row. */
@@ -29700,6 +29760,8 @@ index 0000000..527170c
 +
 +/* This game's name as players know it ("Famous Biker 2"), or fallback. */
 +const char *fb_about_name(const char *fallback);
++/* This game's repository under github.com/AsukaNeo/, or NULL. */
++const char *fb_about_repo(void);
 +/* The small heading row k sits under, or NULL. */
 +const char *fb_about_group(int k);
 +/* The rows the tab shows, 0..count-1. */
@@ -29784,7 +29846,7 @@ index 0000000..8ca0b7f
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..ae38596 100644
+index cee70c0..0908b6e 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -29891,7 +29953,7 @@ index cee70c0..ae38596 100644
  /* Which keys are down, for the pad stand-in in src/input: this window
   * records them in the shared key table (src/input/keyboard.c).
   *
-@@ -37,16 +101,32 @@
+@@ -37,16 +101,34 @@
   * drawing through GDI never sees it change. The window that has the focus
   * is the thing that receives the keys, so that is what has to remember
   * them. */
@@ -29903,6 +29965,8 @@ index cee70c0..ae38596 100644
 -#include "../nv2a/nv2a_mmio_hook.h"
 +#include "keyboard.h"
 +#include "fb_about.h"
++#include "update_check.h"
++#include <shellapi.h>
 +#include "fb_ui.h"
 +#include "fb_game.h"
 +
@@ -29930,7 +29994,7 @@ index cee70c0..ae38596 100644
  static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
  static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  
-@@ -65,68 +145,59 @@ static uint32_t     *s_present[2];
+@@ -65,68 +147,59 @@ static uint32_t     *s_present[2];
  static LONG          s_present_idx = -1;   /* -1 until the first flip */
  static SRWLOCK       s_present_lock = SRWLOCK_INIT;
  
@@ -30052,7 +30116,7 @@ index cee70c0..ae38596 100644
  }
  
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
-@@ -153,8 +224,64 @@ void xbox_FramebufferWindowSetAA(uint32_t sy)
+@@ -153,8 +226,64 @@ void xbox_FramebufferWindowSetAA(uint32_t sy)
  }
  
  /* Called by the pushbuffer executor when the title flips. */
@@ -30117,7 +30181,7 @@ index cee70c0..ae38596 100644
      const uint8_t *src;
      LONG next;
      uint32_t bpp, x, y;
-@@ -201,16 +328,20 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -201,16 +330,20 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
              memset(dst, 0, (size_t)s_fb_width * 4);
          }
      }
@@ -30140,7 +30204,7 @@ index cee70c0..ae38596 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,76 +372,488 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,76 +374,495 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -30156,6 +30220,9 @@ index cee70c0..ae38596 100644
 +enum { AA_OFF, AA_FXAA, AA_SMAA, AA_COUNT };
 +enum { SCALE_FIT, SCALE_INTEGER, SCALE_STRETCH };
 +enum { FG_OFF, FG_BLEND, FG_MOTION };
++/* Updates: Off (no check), Notify (the launcher offers a newer release,
++ * installed when chosen) or Auto (installed by itself on the launcher). */
++enum { UPD_OFF, UPD_NOTIFY, UPD_AUTO };
 +
 +/* The renderer ([display] renderer): fb_cfg.gpu is 0 (software), GPU_D3D11
 + * (gpu) or GPU_VULKAN (vulkan, offered where the toolkit was built with its
@@ -30192,6 +30259,7 @@ index cee70c0..ae38596 100644
 +
 +static struct {
 +    int  vsync, filter, scale, fullscreen, window_scale, gdi, fps_counter;
++    int  updates;           /* UPD_: check GitHub for a newer release on the launcher, and install it */
 +    int  rumble, deadzone;  /* [input]; applied to the input layer at start */
 +    int  square;            /* [input] square_stick: full diagonals, as on the Duke */
 +    int  playstation;       /* [input] playstation: XBOX_PS_OFF, _ON or _AUTO */
@@ -30401,6 +30469,9 @@ index cee70c0..ae38596 100644
 +    cfg_str("RECOMP_WINDOW_TITLE", "title", RECOMP_APP_NAME,
 +            s_cfg.title, sizeof s_cfg.title);
 +    s_cfg.fps_counter = cfg_int("RECOMP_FPS_COUNTER", "fps_counter", 0) != 0;
++    s_cfg.updates = cfg_int("RECOMP_UPDATES", "updates", UPD_NOTIFY);
++    if (s_cfg.updates < UPD_OFF || s_cfg.updates > UPD_AUTO)
++        s_cfg.updates = UPD_NOTIFY;
 +    s_cfg.rumble = cfg_int_in("input", "RECOMP_RUMBLE", "rumble", 1) != 0;
 +    s_cfg.deadzone = cfg_int_in("input", "RECOMP_PAD_DEADZONE", "deadzone", 0);
 +    s_cfg.square = cfg_int_in("input", "RECOMP_PAD_SQUARE", "square_stick", 0) != 0;
@@ -30681,7 +30752,7 @@ index cee70c0..ae38596 100644
          /* RECOMP_KEY_TRACE: each key as it arrives, edge-triggered.
           *
           * The obvious diagnostic -- sampling which keys are held, once a
-@@ -332,43 +875,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -332,43 +884,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KEYUP:
      case WM_SYSKEYUP:
          xbox_InputKeySet((int)w, 0);
@@ -30736,7 +30807,7 @@ index cee70c0..ae38596 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,141 +977,4093 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,141 +986,4141 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -30757,7 +30828,7 @@ index cee70c0..ae38596 100644
 +enum { OV_FULLSCREEN, OV_VSYNC, OV_FILTER, OV_SCALE, OV_GPU, OV_RENDER, OV_WIDE,
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_SQUARE, OV_PSPADS, OV_VOLUME, OV_SKIPINTRO, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
-+       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_ABOUT, OV_ABOUTBACK, OV_PORTS, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
++       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_ABOUT, OV_ABOUTBACK, OV_PORTS, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
 +       OV_GAME0, OV_GAMELAST = OV_GAME0 + 3, OV_CARD, OV_ITEMS };
 +#define OV_MAX_ROWS 34
 +
@@ -30892,12 +30963,22 @@ index cee70c0..ae38596 100644
 -    BITMAPINFO bi;
 -    RECT r;
 -    int fb_pinned;
-+/* No update check in this port yet: the title card has no Update row. */
++/* The title card shows its Update row. The check answers from another thread
++ * at any moment, so only card_sync (the window thread, before it reads the
++ * rows) changes this, and moves the selection with its item: Enter pressed
++ * on Settings never lands on Update. */
 +static int s_card_update;
  
 -    (void)unused;
 +static void card_sync(void)
 +{
++    int on = update_check_newer() != NULL;
++    if (on == s_card_update)
++        return;
++    if (s_launcher == LAUNCHER_CARD && s_ov.sel >= 1)
++        s_ov.sel += on ? 1 : s_ov.sel > 1 ? -1 : 0;
++    s_card_update = on;
++    s_ov.dirty = 1;
 +}
  
 -    {
@@ -30915,6 +30996,8 @@ index cee70c0..ae38596 100644
 +    int n = 0, i;
 +    if (s_launcher == LAUNCHER_CARD) {
 +        rows[n++] = OV_PLAY;
++        if (s_card_update)
++            rows[n++] = OV_UPDATE;
 +        rows[n++] = OV_SETTINGS;
 +        rows[n++] = OV_PORTS;
 +        rows[n++] = OV_EXIT;
@@ -30969,6 +31052,7 @@ index cee70c0..ae38596 100644
 +        rows[n++] = OV_CARD;
 +    if (xbox_PathHasIntroMovies())
 +        rows[n++] = OV_SKIPINTRO;
++    rows[n++] = OV_UPDATES;
 +    rows[n++] = OV_UISCALE;
 +    rows[n++] = OV_BRIGHT;
 +    if (s_launcher)
@@ -31013,7 +31097,7 @@ index cee70c0..ae38596 100644
 +    static const int order[] = { OV_FULLSCREEN, OV_WIDE, OV_SCALE, OV_FRAMEGEN, OV_VSYNC, OV_FPS,
 +                                 OV_GPU, OV_RENDER, OV_FXAA, OV_ANISO, OV_UISCALE, OV_FILTER,
 +                                 OV_SHARPEN, OV_BRIGHT, OV_RUMBLE, OV_PSPADS, OV_DEADZONE, OV_SQUARE,
-+                                 OV_VOLUME, OV_SKIPINTRO, OV_SCREENSHOT, OV_EXIT, OV_RESTART };
++                                 OV_VOLUME, OV_SKIPINTRO, OV_UPDATES, OV_SCREENSHOT, OV_EXIT, OV_RESTART };
 +    int k;
 +    if (i >= OV_GAME0 && i <= OV_GAMELAST) {    /* the title's first, at the top */
 +        if (s_game[i - OV_GAME0]->page == FB_PAGE_DISPLAY)   /* [gp1] before Frame generation */
@@ -31119,7 +31203,7 @@ index cee70c0..ae38596 100644
 +        "Widescreen (16:9)", "Anisotropic filtering", "Sharpening", "Anti-aliasing",
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Square stick", "PlayStation pads", "Master volume", "Skip intro movies", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Close",
-+        "Play", "Settings", "Back", "HUD and menu upscaling", "Brightness",
++        "Play", "Settings", "Back", "HUD and menu upscaling", "Brightness", "Update", "Updates",
 +        [OV_PORTS] = "More ports"
 +    };
 +    if (s_gpu_pending < 0)
@@ -31127,6 +31211,20 @@ index cee70c0..ae38596 100644
 +    if (s_wide_pending < 0)
 +        s_wide_pending = s_cfg.widescreen;
 +    *label = labels[i];
++    if (i == OV_UPDATE) {
++        static char upd[64];
++        int pct, st = update_status(&pct);
++        const char *v = update_check_newer();
++        if (st == UPDATE_DOWNLOADING)
++            snprintf(upd, sizeof upd, "Downloading %s: %d%%", v, pct);
++        else if (st == UPDATE_INSTALLING || st == UPDATE_DONE)
++            snprintf(upd, sizeof upd, "Installing %s", v);
++        else if (st == UPDATE_FAILED)
++            snprintf(upd, sizeof upd, "Get %s on GitHub", v);
++        else
++            snprintf(upd, sizeof upd, "Update to %s", v);
++        *label = upd;
++    }
 +    value[0] = 0;
 +    switch (i) {
 +    case OV_FULLSCREEN: snprintf(value, n, "%s", s_is_fullscreen ? "On" : "Off"); break;
@@ -31191,6 +31289,9 @@ index cee70c0..ae38596 100644
 +        else              snprintf(value, n, "Muted");
 +        break;
 +    case OV_SKIPINTRO:  snprintf(value, n, "%s", xbox_PathGetSkipIntros() ? "On" : "Off"); break;
++    case OV_UPDATES:    snprintf(value, n, "%s", update_by_launcher() ? "RecompLauncher"
++                                 : s_cfg.updates == UPD_AUTO ? "Auto"
++                                 : s_cfg.updates == UPD_NOTIFY ? "Notify" : "Off"); break;
 +    case OV_DEADZONE: {
 +        int dz = xbox_InputGetDeadZone();
 +        if (dz) snprintf(value, n, "%d%%", (dz * 100 + 16383) / 32767);
@@ -31219,6 +31320,7 @@ index cee70c0..ae38596 100644
 +    ok &= WritePrivateProfileStringA("display", "scale", scale_name(s_cfg.scale), s_ini);
 +    ok &= WritePrivateProfileStringA("display", "fullscreen", s_is_fullscreen ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "fps_counter", s_cfg.fps_counter ? "1" : "0", s_ini);
++    ok &= WritePrivateProfileStringA("display", "updates", s_cfg.updates == UPD_AUTO ? "2" : s_cfg.updates == UPD_NOTIFY ? "1" : "0", s_ini);
 +    snprintf(v, sizeof v, "%d", s_cfg.window_scale);
 +    ok &= WritePrivateProfileStringA("display", "window_scale", v, s_ini);
 +    ok &= WritePrivateProfileStringA("display", "renderer",
@@ -31268,8 +31370,6 @@ index cee70c0..ae38596 100644
 -        } else if (s_fb_va && s_fb_pitch && s_rgb) {
 -            /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
 -             * before, which is also what a title that never flips needs. */
--            const uint8_t *src =
--                (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
 +    }
 +    if (ok) {
 +        char msg[160];
@@ -31429,6 +31529,13 @@ index cee70c0..ae38596 100644
 +        if (s_cfg.volume > 100) s_cfg.volume = 100;
 +        volume_apply();
 +        break;
++    case OV_UPDATES:
++        if (update_by_launcher())
++            break;
++        s_cfg.updates = (s_cfg.updates + 3 + dir) % 3;
++        if (s_cfg.updates != UPD_OFF)
++            update_check_start(fb_about_repo(), s_about_version);
++        break;
 +    case OV_SKIPINTRO:
 +        s_cfg.skip_intros = !xbox_PathGetSkipIntros();
 +        xbox_PathSetSkipIntros(s_cfg.skip_intros);
@@ -31529,6 +31636,13 @@ index cee70c0..ae38596 100644
 +    case OV_EXIT:       request_exit(); break;
 +    case OV_CLOSE:      ov_set_open(0); break;
 +    case OV_PLAY:       launcher_play(); break;
++    case OV_UPDATE:
++        if (update_status(NULL) == UPDATE_IDLE)
++            update_install_start();
++        if (update_status(NULL) == UPDATE_FAILED || update_status(NULL) == UPDATE_IDLE)
++            ShellExecuteA(NULL, "open", update_page(), NULL, NULL, SW_SHOWNORMAL);
++        s_ov.dirty = 1;
++        break;
 +    case OV_SETTINGS:   launcher_page(LAUNCHER_SETTINGS, 0); break;
 +    case OV_BACK:       ov_back(); break;
 +    case OV_PORTS: {                /* the author's page, which lists every port */
@@ -32110,7 +32224,7 @@ index cee70c0..ae38596 100644
 +        return "Sticks";
 +    case OV_VOLUME:
 +        return "Sound";
-+    case OV_SKIPINTRO:
++    case OV_SKIPINTRO: case OV_UPDATES:
 +        return "Game";
 +    case OV_SCREENSHOT: case OV_EXIT:
 +        return "Now";
@@ -32153,6 +32267,9 @@ index cee70c0..ae38596 100644
 +    case OV_SQUARE:     return "Stretches the stick's diagonals to the corners, as on the original Xbox pad.";
 +    case OV_PSPADS:     return "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.";
 +    case OV_VOLUME:     return "The volume of everything the game plays: music, effects and movies.";
++    case OV_UPDATE:     return "Downloads the new version from GitHub, checks it, installs it here and restarts. Your saves and settings stay.";
++    case OV_UPDATES:    return update_by_launcher() ? "RecompLauncher keeps this game up to date."
++                             : "Notify checks GitHub for a new version when the game starts and offers it on the title screen. Auto also installs it. Off never checks.";
 +    case OV_SKIPINTRO:  return "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.";
 +    case OV_SCREENSHOT: return "Saves the picture on screen beside the game. F12 also takes one.";
 +    case OV_SAVE:       return "Keeps these settings for next time.";
@@ -32323,7 +32440,7 @@ index cee70c0..ae38596 100644
 +        }
 +        SetRect(&r, x, y, x + sz.cx + fh, y + bh);     /* italics lean out of their box */
 +        ov_text(labels[i], r, DT_LEFT, sel ? RGB(255, 255, 255)
-+                : ov_mix(s_th.text, ground, 85));
++                : rows[i] == OV_UPDATE ? s_th.hot : ov_mix(s_th.text, ground, 85));
 +    }
 +
 +    fh = ch / 24;
@@ -34750,8 +34867,8 @@ index cee70c0..ae38596 100644
 +        } else if (s_fb_va && s_fb_pitch && s_rgb) {
 +            /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
 +             * before, which is also what a title that never flips needs. */
-+            const uint8_t *src =
-+                (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+             const uint8_t *src =
+                 (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
              fb_convert(src, s_fb_pitch / s_fb_width);
 -            if (!fb_pinned)
 -                fb_overlay();
@@ -34809,7 +34926,7 @@ index cee70c0..ae38596 100644
 +            new_frame = game ? game != last_game : s_flips != last_flips;
 +            if (new_frame)
 +                last_game = game;
-         }
++        }
 +        /* [rp1] Variable refresh in fullscreen. A 30 fps game is under the
 +        * display's VRR floor (about 48 Hz): presented with vsync at 30 a
 +        * second, G-Sync engaged only now and then and frames reached the
@@ -34884,7 +35001,7 @@ index cee70c0..ae38596 100644
 +                fprintf(stderr, "  [FBWIN] variable refresh: gone, vsync as before\n");
 +            }
 +            repeat_due = s_vrr_present && have && xbox_VblankCount() != s_rp_vbl;
-+        }
+         }
 +        fresh = fg_on || new_frame || resized || s_ov.dirty || repeat_due
 +                || xbox_PvideoChangeCount() != last_pvideo  /* a movie frame */
 +                || s_present_idx < 0 || GetTickCount() - last_draw >= 100;
@@ -34940,7 +35057,7 @@ index cee70c0..ae38596 100644
          {
              /* One dump a few seconds in, so the title has had time to render
               * something rather than catching the first blank frame.
-@@ -599,45 +5074,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +5131,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -35054,7 +35171,7 @@ index cee70c0..ae38596 100644
      return 0;
  }
  
-@@ -645,7 +5168,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +5225,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -35063,7 +35180,7 @@ index cee70c0..ae38596 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5179,54 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5236,77 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
@@ -35095,15 +35212,38 @@ index cee70c0..ae38596 100644
 +    s_launcher_used = 1;
 +    s_ov.sel = 0;
 +    s_ov.dirty = 1;
++    update_cleanup();
++    if (s_cfg.updates != UPD_OFF)
++        update_check_start(fb_about_repo(), version);
 +    InterlockedExchange(&s_launcher, LAUNCHER_CARD);
 +    fprintf(stderr, "  [FBWIN] launcher: title card\n");
 +    xbox_FramebufferWindowStart();
 +    /* Until Play. Exit to Windows or closing the window ends the process
 +     * from the window thread; a window that never opened lets the title
 +     * start as it would have without one. */
-+    while (WaitForSingleObject(s_launcher_play, 100) == WAIT_TIMEOUT)
++    while (WaitForSingleObject(s_launcher_play, 100) == WAIT_TIMEOUT) {
++        static int seen = -1, seen_pct = -1;
++        int pct, st = update_status(&pct), offered = update_check_newer() != NULL;
 +        if (!s_fb_running && !s_fb_closed)
 +            break;
++        /* A newer release: redraw for its button; in Auto, install it. Once
++         * it is installed, start the new version (the settings are saved). */
++        if (offered && s_cfg.updates == UPD_AUTO && st == UPDATE_IDLE)
++            update_install_start();
++        if (offered * 1000 + st != seen || pct != seen_pct) {
++            seen = offered * 1000 + st;
++            seen_pct = pct;
++            s_ov.dirty = 1;
++        }
++        if (st == UPDATE_DONE && s_launcher) {
++            static int restarted;
++            fprintf(stderr, "  [FBWIN] launcher: update installed, restarting\n");
++            if (!restarted) {
++                restarted = 1;
++                restart_program();
++            }
++        }
++    }
 +    InterlockedExchange(&s_launcher, LAUNCHER_OFF);
 +}
 +
@@ -59583,6 +59723,523 @@ index 0000000..b0ca794
 +Unmodified: SMAA.hlsl, Textures/AreaTex.h (160x560 RG8) and
 +Textures/SearchTex.h (64x16 R8) as AreaTex.h and SearchTex.h, LICENSE.txt.
 +../post_hlsl.inc is made from SMAA.hlsl by ../make_post_inc.py.
+diff --git a/src/video/update_check.c b/src/video/update_check.c
+new file mode 100644
+index 0000000..a681271
+--- /dev/null
++++ b/src/video/update_check.c
+@@ -0,0 +1,459 @@
++/* update_check.c - see update_check.h.
++ *
++ * The check is one HTTPS GET of api.github.com/repos/AsukaNeo/<repo>/
++ * releases/latest on a thread of its own, with short timeouts. The request
++ * carries a generic User Agent and nothing about the player. The reply's
++ * "tag_name" ("v1.3.0") is compared with this build's version number by
++ * number. A full release is offered full releases only; a pre-release build
++ * is offered the newest release, pre-releases included. Any failure (no network, a proxy, rate limits) means nothing is
++ * shown. */
++#include "update_check.h"
++
++#include <windows.h>
++#include <winhttp.h>
++#include <bcrypt.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static char          s_repo[64], s_version[48];
++static char          s_newer[48];
++static char          s_zip_url[512], s_zip_name[128], s_sha256[65];
++static char          s_page[160];
++static volatile LONG s_found;      /* 1 once s_newer holds a newer version */
++static volatile LONG s_state;      /* UPDATE_* */
++static volatile LONG s_percent;
++
++/* ---- versions and the reply ---------------------------------------------- */
++
++/* "v1.2.10-beta" -> {1, 2, 10}; returns how many numbers were read (0-3). */
++static int parse_version(const char *s, int v[3])
++{
++    int n = 0;
++    v[0] = v[1] = v[2] = 0;
++    if (*s == 'v' || *s == 'V')
++        s++;
++    while (n < 3 && *s >= '0' && *s <= '9') {
++        v[n++] = (int)strtol(s, (char **)&s, 10);
++        if (*s != '.')
++            break;
++        s++;
++    }
++    return n;
++}
++
++static int is_release(const char *version)
++{
++    int v[3];
++    return parse_version(version, v) >= 2 && !strstr(version, "dirty") && strcmp(version, "dev");
++}
++
++/* Whether tag (from GitHub) is a later version than ours. The same numbers
++ * count as the same release, so 1.0.0 after 1.0.0-beta isn't offered (our
++ * full releases always follow a beta with a new number). */
++static int newer(const char *tag, const char *ours)
++{
++    int a[3], b[3], i;
++    if (parse_version(tag, a) < 2 || parse_version(ours, b) < 2)
++        return 0;
++    for (i = 0; i < 3; i++)
++        if (a[i] != b[i])
++            return a[i] > b[i];
++    return 0;
++}
++
++/* The string value after "key": at or after p, into out. Returns the end of
++ * the value, or NULL. JSON escapes are not undone: none of the values read
++ * here (tags, URLs, file names, digests) have any. */
++static const char *json_str(const char *p, const char *key, char *out, size_t n)
++{
++    char pat[48];
++    size_t i = 0;
++    snprintf(pat, sizeof pat, "\"%s\"", key);
++    p = strstr(p, pat);
++    if (!p || !(p = strchr(p + strlen(pat), ':')) || !(p = strchr(p, '"')))
++        return NULL;
++    for (p++; *p && *p != '"' && i + 1 < n; p++)
++        out[i++] = *p;
++    out[i] = 0;
++    return p;
++}
++
++/* The release's zip for Windows: the asset whose name ends in
++ * "-windows-x64.zip", with its download URL and "sha256:" digest. */
++static void find_zip(const char *json)
++{
++    const char *p = strstr(json, "\"assets\"");
++    char name[128], digest[80], url[512];
++    while (p && (p = json_str(p, "name", name, sizeof name)) != NULL) {
++        const char *d, *u, *next = strstr(p, "\"name\"");
++        size_t len = strlen(name);
++        if (len < 16 || _stricmp(name + len - 16, "-windows-x64.zip"))
++            continue;
++        d = json_str(p, "digest", digest, sizeof digest);
++        u = json_str(p, "browser_download_url", url, sizeof url);
++        if (!u || (next && u > next))
++            return;
++        snprintf(s_zip_url, sizeof s_zip_url, "%s", url);
++        snprintf(s_zip_name, sizeof s_zip_name, "%s", name);
++        if (d && (!next || d < next) && !strncmp(digest, "sha256:", 7) && strlen(digest + 7) == 64)
++            snprintf(s_sha256, sizeof s_sha256, "%s", digest + 7);
++        return;
++    }
++}
++
++/* ---- HTTP ------------------------------------------------------------------ */
++
++/* GET url. Into buf (up to n-1 bytes, NUL-terminated) when to is NULL, else
++ * written to the file to, with s_percent kept up to date. Returns the bytes
++ * read, or -1. */
++static long long http_get(const char *url, char *buf, size_t n, const wchar_t *to)
++{
++    URL_COMPONENTSW uc;
++    wchar_t wurl[600], host[256], path[600];
++    HINTERNET ses, con = NULL, req = NULL;
++    DWORD status = 0, slen = sizeof status, len;
++    long long got = -1, total = 0;
++    HANDLE out = INVALID_HANDLE_VALUE;
++    char chunk[65536];
++
++    MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 600);
++    memset(&uc, 0, sizeof uc);
++    uc.dwStructSize = sizeof uc;
++    uc.lpszHostName = host; uc.dwHostNameLength = 256;
++    uc.lpszUrlPath = path; uc.dwUrlPathLength = 600;
++    if (!WinHttpCrackUrl(wurl, 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS)
++        return -1;
++    ses = WinHttpOpen(L"xboxrecomp-update-check", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
++                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
++    if (!ses)
++        return -1;
++    WinHttpSetTimeouts(ses, 5000, 5000, 5000, to ? 30000 : 5000);
++    con = WinHttpConnect(ses, host, uc.nPort, 0);
++    if (con)
++        req = WinHttpOpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER,
++                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
++    if (req && WinHttpSendRequest(req, to ? WINHTTP_NO_ADDITIONAL_HEADERS : L"Accept: application/vnd.github+json\r\n",
++                                  (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
++        WinHttpReceiveResponse(req, NULL) &&
++        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX) &&
++        status == 200) {
++        wchar_t clen[32];
++        DWORD cl = sizeof clen;
++        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
++                                clen, &cl, WINHTTP_NO_HEADER_INDEX))
++            total = _wtoi64(clen);
++        if (to)
++            out = CreateFileW(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (!to || out != INVALID_HANDLE_VALUE) {
++            got = 0;
++            for (;;) {
++                char *dst = to ? chunk : buf + got;
++                DWORD room = to ? (DWORD)sizeof chunk : (DWORD)(n - 1 - (size_t)got);
++                DWORD wrote;
++                if (!room || !WinHttpReadData(req, dst, room, &len)) {
++                    if (room)
++                        got = -1;
++                    break;
++                }
++                if (!len)
++                    break;
++                if (to && (!WriteFile(out, chunk, len, &wrote, NULL) || wrote != len)) {
++                    got = -1;
++                    break;
++                }
++                got += len;
++                if (to && total > 0)
++                    InterlockedExchange(&s_percent, (LONG)(got * 100 / total));
++            }
++            if (out != INVALID_HANDLE_VALUE)
++                CloseHandle(out);
++        }
++    }
++    if (!to && buf && n)
++        buf[got > 0 ? got : 0] = 0;
++    if (req) WinHttpCloseHandle(req);
++    if (con) WinHttpCloseHandle(con);
++    WinHttpCloseHandle(ses);
++    if (got < 0 || (total > 0 && got != total))
++        return -1;
++    return got;
++}
++
++/* ---- the check ------------------------------------------------------------- */
++
++static DWORD WINAPI check_thread(void *arg)
++{
++    static char body[262144];
++    char url[160], tag[48];
++    (void)arg;
++    /* A full release asks for the latest full release. A pre-release
++     * ("0.9.1-beta") asks for the newest release of any kind, since a port
++     * with only pre-releases has no "latest" on GitHub; the reply is then a
++     * list whose first entry is read the same way. */
++    if (strchr(s_version, '-'))
++        snprintf(url, sizeof url, "https://api.github.com/repos/AsukaNeo/%s/releases?per_page=1", s_repo);
++    else
++        snprintf(url, sizeof url, "https://api.github.com/repos/AsukaNeo/%s/releases/latest", s_repo);
++    if (http_get(url, body, sizeof body, NULL) > 0 && json_str(body, "tag_name", tag, sizeof tag)) {
++        if (newer(tag, s_version)) {
++            find_zip(body);
++            snprintf(s_newer, sizeof s_newer, "%s", tag[0] == 'v' || tag[0] == 'V' ? tag + 1 : tag);
++            InterlockedExchange(&s_found, 1);
++        }
++        fprintf(stderr, "  [UPDATE] latest release %s, this is %s%s%s\n", tag, s_version,
++                s_found ? ": newer one offered" : "",
++                s_found && !s_sha256[0] ? " (no checksum: opens the page instead of installing)" : "");
++    } else {
++        fprintf(stderr, "  [UPDATE] no answer from GitHub; nothing shown\n");
++    }
++    return 0;
++}
++
++int update_by_launcher(void)
++{
++    const char *v = getenv("RECOMPLAUNCHER");
++    return v && !strcmp(v, "1");
++}
++
++void update_check_start(const char *repo, const char *version)
++{
++    static LONG started;
++    HANDLE h;
++    if (update_by_launcher() || !repo || !version || !is_release(version) || InterlockedExchange(&started, 1))
++        return;
++    snprintf(s_repo, sizeof s_repo, "%s", repo);
++    snprintf(s_version, sizeof s_version, "%s", version);
++    snprintf(s_page, sizeof s_page, "https://github.com/AsukaNeo/%s/releases%s", repo,
++             strchr(version, '-') ? "" : "/latest");
++    h = CreateThread(NULL, 0, check_thread, NULL, 0, NULL);
++    if (h)
++        CloseHandle(h);
++}
++
++const char *update_check_newer(void)
++{
++    return s_found ? s_newer : NULL;
++}
++
++const char *update_page(void)
++{
++    return s_page;
++}
++
++int update_status(int *percent)
++{
++    if (percent)
++        *percent = (int)s_percent;
++    return (int)s_state;
++}
++
++/* ---- installing ------------------------------------------------------------ */
++
++static void exe_dir(wchar_t *dir, size_t n)
++{
++    wchar_t *slash;
++    GetModuleFileNameW(NULL, dir, (DWORD)n);
++    slash = wcsrchr(dir, L'\\');
++    if (slash)
++        *slash = 0;
++}
++
++/* SHA-256 of a file as 64 lower-case hex digits. */
++static int file_sha256(const wchar_t *path, char out[65])
++{
++    BCRYPT_ALG_HANDLE alg;
++    BCRYPT_HASH_HANDLE h;
++    unsigned char digest[32], buf[65536];
++    DWORD len;
++    HANDLE f;
++    int i, ok = 0;
++    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++    if (f == INVALID_HANDLE_VALUE)
++        return 0;
++    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0) {
++        if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0) {
++            ok = 1;
++            while (ok && ReadFile(f, buf, sizeof buf, &len, NULL) && len)
++                ok = BCryptHashData(h, buf, len, 0) == 0;
++            ok = ok && BCryptFinishHash(h, digest, sizeof digest, 0) == 0;
++            BCryptDestroyHash(h);
++        }
++        BCryptCloseAlgorithmProvider(alg, 0);
++    }
++    CloseHandle(f);
++    for (i = 0; ok && i < 32; i++)
++        sprintf(out + i * 2, "%02x", digest[i]);
++    return ok;
++}
++
++/* Runs Windows's tar.exe to unpack zip into dir, dropping the zip's top
++ * folder ("AggroRoyale-1.3.0\"). */
++static int unpack(const wchar_t *zip, const wchar_t *dir)
++{
++    wchar_t tar[MAX_PATH], cmd[MAX_PATH * 3];
++    STARTUPINFOW si;
++    PROCESS_INFORMATION pi;
++    DWORD code = 1;
++    GetSystemDirectoryW(tar, MAX_PATH);
++    wcscat_s(tar, MAX_PATH, L"\\tar.exe");
++    swprintf(cmd, sizeof cmd / sizeof cmd[0], L"\"%s\" -xf \"%s\" -C \"%s\" --strip-components=1", tar, zip, dir);
++    memset(&si, 0, sizeof si);
++    si.cb = sizeof si;
++    if (!CreateProcessW(tar, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
++        return 0;
++    WaitForSingleObject(pi.hProcess, 120000);
++    GetExitCodeProcess(pi.hProcess, &code);
++    CloseHandle(pi.hThread);
++    CloseHandle(pi.hProcess);
++    return code == 0;
++}
++
++/* Moves every file under from into to (same layout), keeping *.ini files
++ * already in to. A file that can't be replaced (in use) is renamed to
++ * <name>.old first and listed in olds, for update_cleanup. */
++static int install_tree(const wchar_t *from, const wchar_t *to, FILE *olds)
++{
++    wchar_t pat[MAX_PATH], src[MAX_PATH], dst[MAX_PATH], old[MAX_PATH];
++    WIN32_FIND_DATAW fd;
++    HANDLE h;
++    int ok = 1;
++    CreateDirectoryW(to, NULL);
++    swprintf(pat, MAX_PATH, L"%s\\*", from);
++    h = FindFirstFileW(pat, &fd);
++    if (h == INVALID_HANDLE_VALUE)
++        return 0;
++    do {
++        size_t len = wcslen(fd.cFileName);
++        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
++            continue;
++        swprintf(src, MAX_PATH, L"%s\\%s", from, fd.cFileName);
++        swprintf(dst, MAX_PATH, L"%s\\%s", to, fd.cFileName);
++        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++            ok &= install_tree(src, dst, olds);
++            continue;
++        }
++        if (len > 4 && !_wcsicmp(fd.cFileName + len - 4, L".ini") &&
++            GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES)
++            continue;                         /* the player's settings stay */
++        if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(dst)) {
++            swprintf(old, MAX_PATH, L"%s.old", dst);
++            DeleteFileW(old);
++            if (!MoveFileW(dst, old)) {
++                ok = 0;
++                continue;
++            }
++            fwprintf(olds, L"%s\n", old);
++        }
++        if (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
++            ok = 0;
++    } while (FindNextFileW(h, &fd));
++    FindClose(h);
++    return ok;
++}
++
++static DWORD WINAPI install_thread(void *arg)
++{
++    wchar_t dir[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], unpacked[MAX_PATH], list[MAX_PATH];
++    char sha[65];
++    FILE *olds;
++    int ok;
++    (void)arg;
++    exe_dir(dir, MAX_PATH);
++    swprintf(work, MAX_PATH, L"%s\\update", dir);
++    swprintf(zip, MAX_PATH, L"%s\\update\\%hs", dir, s_zip_name);
++    swprintf(unpacked, MAX_PATH, L"%s\\update\\new", dir);
++    swprintf(list, MAX_PATH, L"%s\\update-old.txt", dir);
++    CreateDirectoryW(work, NULL);
++    CreateDirectoryW(unpacked, NULL);
++    fprintf(stderr, "  [UPDATE] downloading %s\n", s_zip_name);
++    if (http_get(s_zip_url, NULL, 0, zip) <= 0) {
++        fprintf(stderr, "  [UPDATE] download failed\n");
++        InterlockedExchange(&s_state, UPDATE_FAILED);
++        return 0;
++    }
++    if (!file_sha256(zip, sha) || _stricmp(sha, s_sha256)) {
++        fprintf(stderr, "  [UPDATE] checksum mismatch (got %s, GitHub says %s): not installed\n", sha, s_sha256);
++        DeleteFileW(zip);
++        InterlockedExchange(&s_state, UPDATE_FAILED);
++        return 0;
++    }
++    InterlockedExchange(&s_state, UPDATE_INSTALLING);
++    if (!unpack(zip, unpacked)) {
++        fprintf(stderr, "  [UPDATE] could not unpack the zip\n");
++        InterlockedExchange(&s_state, UPDATE_FAILED);
++        return 0;
++    }
++    olds = _wfopen(list, L"a, ccs=UTF-8");
++    if (!olds) {
++        InterlockedExchange(&s_state, UPDATE_FAILED);
++        return 0;
++    }
++    ok = install_tree(unpacked, dir, olds);
++    fclose(olds);
++    fprintf(stderr, "  [UPDATE] %s %s\n", ok ? "installed" : "installed with errors:", ok ? s_newer : "some files kept their old version");
++    InterlockedExchange(&s_state, ok ? UPDATE_DONE : UPDATE_FAILED);
++    return 0;
++}
++
++void update_install_start(void)
++{
++    HANDLE h;
++    if (!s_found || !s_zip_url[0] || !s_sha256[0] ||
++        InterlockedCompareExchange(&s_state, UPDATE_DOWNLOADING, UPDATE_IDLE) != UPDATE_IDLE)
++        return;
++    InterlockedExchange(&s_percent, 0);
++    h = CreateThread(NULL, 0, install_thread, NULL, 0, NULL);
++    if (h)
++        CloseHandle(h);
++    else
++        InterlockedExchange(&s_state, UPDATE_FAILED);
++}
++
++/* Deletes a folder and everything in it. */
++static void remove_tree(const wchar_t *path)
++{
++    wchar_t pat[MAX_PATH], sub[MAX_PATH];
++    WIN32_FIND_DATAW fd;
++    HANDLE h;
++    swprintf(pat, MAX_PATH, L"%s\\*", path);
++    h = FindFirstFileW(pat, &fd);
++    if (h != INVALID_HANDLE_VALUE) {
++        do {
++            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
++                continue;
++            swprintf(sub, MAX_PATH, L"%s\\%s", path, fd.cFileName);
++            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++                remove_tree(sub);
++            else
++                DeleteFileW(sub);
++        } while (FindNextFileW(h, &fd));
++        FindClose(h);
++    }
++    RemoveDirectoryW(path);
++}
++
++void update_cleanup(void)
++{
++    wchar_t dir[MAX_PATH], work[MAX_PATH], list[MAX_PATH], line[MAX_PATH];
++    FILE *f;
++    exe_dir(dir, MAX_PATH);
++    swprintf(list, MAX_PATH, L"%s\\update-old.txt", dir);
++    f = _wfopen(list, L"r, ccs=UTF-8");
++    if (f) {
++        while (fgetws(line, MAX_PATH, f)) {
++            size_t n = wcslen(line);
++            while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r'))
++                line[--n] = 0;
++            /* Only files this updater renamed: <dir>\...\<name>.old. */
++            if (n > 4 && !_wcsicmp(line + n - 4, L".old") && !_wcsnicmp(line, dir, wcslen(dir)))
++                DeleteFileW(line);
++        }
++        fclose(f);
++        DeleteFileW(list);
++    }
++    swprintf(work, MAX_PATH, L"%s\\update", dir);
++    if (GetFileAttributesW(work) != INVALID_FILE_ATTRIBUTES)
++        remove_tree(work);
++}
+diff --git a/src/video/update_check.h b/src/video/update_check.h
+new file mode 100644
+index 0000000..c433338
+--- /dev/null
++++ b/src/video/update_check.h
+@@ -0,0 +1,46 @@
++/* update_check.h - asks GitHub, once per start, whether this port has a newer
++ * release, and on request (or by itself, in Auto mode) downloads, checks and
++ * installs it beside the exe, so the launcher can restart into it.
++ *
++ * Installing: the release zip is downloaded into update\ beside the exe and
++ * checked against the SHA-256 GitHub publishes for it; nothing is installed
++ * if they differ or GitHub gives none. It is unpacked with Windows's own
++ * tar.exe, and each file replaces the one beside the exe (a file in use, such
++ * as the running exe, is renamed to <name>.old first and deleted at the next
++ * start). Settings files (*.ini) already there are never replaced. */
++#ifndef UPDATE_CHECK_H
++#define UPDATE_CHECK_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { UPDATE_IDLE, UPDATE_DOWNLOADING, UPDATE_INSTALLING, UPDATE_DONE, UPDATE_FAILED };
++
++/* 1 when RecompLauncher started the game (it sets RECOMPLAUNCHER=1): it
++ * installs and updates the release itself, so nothing here may. */
++int update_by_launcher(void);
++/* Deletes what the last update left (update\ and the renamed *.old files).
++ * Call once at start, before anything else is opened from the exe's folder. */
++void update_cleanup(void);
++/* Starts the check in the background for github.com/AsukaNeo/<repo>, if
++ * version is a release number ("1.2.0", "0.9.1-beta"): a developer build
++ * ("dev", or "-dirty") never checks, nor does a copy RecompLauncher started.
++ * Returns at once. */
++void update_check_start(const char *repo, const char *version);
++/* The newer release's version ("1.3.0") once the check has found one, or NULL
++ * (none, not finished, failed, or not started). */
++const char *update_check_newer(void);
++/* Downloads and installs the newer release in the background. Does nothing
++ * unless update_check_newer() has one and nothing is under way. */
++void update_install_start(void);
++/* UPDATE_*, and for UPDATE_DOWNLOADING the percentage in *percent. */
++int update_status(int *percent);
++/* github.com/AsukaNeo/<repo>/releases/latest, for the browser. */
++const char *update_page(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
 diff --git a/src/video/video_player.h b/src/video/video_player.h
 index a5b912c..fe3495b 100644
 --- a/src/video/video_player.h
@@ -61629,7 +62286,7 @@ index 0000000..ffebffe
 +    assert ran.returncode == 1, ran.stdout + ran.stderr
 +    assert " c=0 " in ran.stdout and " c=32 " in ran.stdout, ran.stdout
 diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
-index b4664f6..364c009 100644
+index b4664f6..6477abd 100644
 --- a/tools/recomp/translator.py
 +++ b/tools/recomp/translator.py
 @@ -85,9 +85,12 @@ def _merge_zero_flag(states):
@@ -61700,7 +62357,20 @@ index b4664f6..364c009 100644
      def translate_function(self, func_addr, func_info):
          """
          Translate a single function to C code.
-@@ -3465,8 +3490,8 @@ class FunctionTranslator:
+@@ -3448,7 +3473,11 @@ class FunctionTranslator:
+             # too: it arrives with g_eflags, so the variable starts with that
+             # edge's answer.
+             entry = bb.start == start
+-            if (incoming is None and bb.start not in unseen_entries
++            # [zf1] A join that agreed on ZF alone (_merge_zero_flag) counts too:
++            # that marker answers je and jne, and any other jcc after it still
++            # lifts to the fallback. After nartovm/xboxrecomp 0d610ede (MIT).
++            if ((incoming is None or incoming[0] == "__zf_from_dest")
++                    and bb.start not in unseen_entries
+                     and (not entry or caller_flags)):
+                 plan = _edge_flag_plan(
+                     bb, [*preds[bb.start], None] if entry else preds[bb.start],
+@@ -3465,8 +3494,8 @@ class FunctionTranslator:
                                  edge_inits[var] = conds[None]
                              break
  
@@ -61711,7 +62381,7 @@ index b4664f6..364c009 100644
  
              first = len(lines)
              for stmt in stmts:
-@@ -3569,12 +3594,45 @@ class FunctionTranslator:
+@@ -3569,12 +3598,45 @@ class FunctionTranslator:
          lines.append(f"}}")
          lines.append(f"")
  
@@ -61757,7 +62427,7 @@ index b4664f6..364c009 100644
      def _find_used_registers(self, instructions):
          """Find which 32-bit registers are referenced by any instruction."""
          regs = set()
-@@ -3621,15 +3679,19 @@ class BatchTranslator:
+@@ -3621,15 +3683,19 @@ class BatchTranslator:
                   trace_functions=None, force_returns=None,
                   coalesce_json_paths=None, protected_function_starts=None,
                   icall_sites_json_path=None, back_edge_yield=False,
@@ -61778,7 +62448,7 @@ index b4664f6..364c009 100644
          self.split_functions = split_functions
          # Per-site indirect-call targets. A saturated site reached more
          # targets than the runtime records, so it is never guarded.
-@@ -3691,6 +3753,14 @@ class BatchTranslator:
+@@ -3691,6 +3757,14 @@ class BatchTranslator:
              trace_functions=trace_functions,
              force_returns=force_returns, icall_sites=self.icall_sites)
          self.translator.back_edge_yield = self.back_edge_yield
@@ -61793,7 +62463,7 @@ index b4664f6..364c009 100644
          self.translator.split_lines = self.split_functions
          self.translator.protected_function_starts = set(
              protected_function_starts or ())
-@@ -3974,6 +4044,18 @@ class BatchTranslator:
+@@ -3974,6 +4048,18 @@ class BatchTranslator:
              for addr, name in self.translator.lifter.referenced_calls.items()
              if name not in defined
          }
@@ -61812,7 +62482,7 @@ index b4664f6..364c009 100644
          stats["unresolved_stubs"] = len(unresolved)
          stats["manual_functions"] = len(manual_decls)
          # Instructions the lifter has no translation for become a comment, and
-@@ -4185,11 +4267,20 @@ class BatchTranslator:
+@@ -4185,11 +4271,20 @@ class BatchTranslator:
                  # Opt-in: each target is a full copy of its function, so a
                  # title with many targets in one function grows by that much.
                  code = (self.translator.entry_stub(addr, unresolved[addr])
@@ -61834,7 +62504,7 @@ index b4664f6..364c009 100644
                  epi = self.translator._stub_epilogue(addr)
                  if epi and epi[0]:
                      # A shared epilogue: run it -- restore the registers it
-@@ -4233,7 +4324,8 @@ class BatchTranslator:
+@@ -4233,7 +4328,8 @@ class BatchTranslator:
          # appended entry would silently break every lookup past it.
          dispatch_entries = sorted(
              [entry for entry in translations if entry[0] not in manual_decls]

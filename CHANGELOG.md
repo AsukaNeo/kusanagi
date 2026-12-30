@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.1-beta (2026-12-30)
+
+- **Update check.** The title card shows an Update button when a newer release is
+  out. Settings > System has Off, Notify and Auto.
+- **F10 and Back+Start open the settings from the title card** too, not only in
+  play.
+- **Starts on a clean Windows.** The Microsoft runtime files the game needs are
+  now in the zip.
+- Fixed a rare black screen or freeze at start-up, and sound that could clip
+  when many voices played at once.
+- A damaged disc image is now refused with a message, instead of leaving files
+  out.
+- Can be set up and updated by RecompLauncher. Started from there, the game
+  leaves updates to it.
+- On Intel graphics, a workaround for small light squares flickering on some
+  surfaces. Not tested on an Intel card yet.
+
 ## 0.9.0-beta (2026-12-28)
 
 - **New menus.** The title card is a list on a slanted panel with the logo on

@@ -15,6 +15,11 @@
 </p>
 
 <p align="center">
+  <a href="https://decompbuddy.com/games/murakumo-renegade-mech-pursuit-xbox"><img alt="Listed on Decomp Buddy" src="https://decompbuddy.com/badge.svg"></a>
+  <a href="https://decompbuddy.com/games/murakumo-renegade-mech-pursuit-xbox?install"><img alt="Install With Decomp Buddy" src="https://decompbuddy.com/install-button.svg"></a>
+</p>
+
+<p align="center">
   <a href="#getting-started">Getting started</a>
   &nbsp;·&nbsp; <a href="#controls-and-settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
@@ -24,7 +29,10 @@
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
-Version 0.9.0-beta.
+> [!NOTE]
+> This is a beta. The game hasn't been played through yet, so freezes or crashes
+> can still happen, and later missions are untested. If you hit something, please
+> [open an issue](https://github.com/AsukaNeo/kusanagi/issues).
 
 ## About
 
@@ -46,10 +54,8 @@ fps, with an experimental 60 fps switch in Settings > Display.
 - Windowed or fullscreen
 - Saves in a `saves` folder next to the exe
 
-### In progress and known issues
+### Known issues
 
-- This is a beta. It hasn't been played through, so freezes or crashes can
-  still happen now and then, and later missions are untested.
 - It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other
   graphics cards are very welcome.
 
@@ -83,7 +89,8 @@ can check your copy before downloading:
    game files is used where it is.
 3. You'll land on the title card: choose Play.
 
-To update, unzip the new version over the old one. Your saves and settings stay
+To update, use the Update button on the title card when a new release is out,
+or unzip the new version over the old one. Your saves and settings stay
 put.
 
 ## Controls and settings
